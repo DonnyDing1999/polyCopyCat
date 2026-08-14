@@ -268,6 +268,11 @@ class HealthConfig:
     check_interval_s: float = 21600.0  # 巡检周期；0 或 null 关闭（默认 6 小时）
     auto_pause: bool = True            # 命中排除规则自动暂停（否则只通知）
     auto_resume: bool = True           # 仅对被巡检暂停的目标：恢复合格自动复跟
+    # 边界规则的连续确认轮数（迟滞）：阈值边界振荡型的规则（持仓中位/胜率/浮亏比例等，
+    # 分类见 engine._HYSTERESIS_KEYS）要连续这么多轮命中同一条才暂停，首轮只记账。
+    # 实证：0xcaf5 卡在「持仓中位 60 分钟」边界上三天切换 3 次状态，两侧都是噪声级差异。
+    # 1 = 关掉迟滞（命中即停，0.34 及之前的行为）。复跟不走迟滞——快放慢停是刻意的。
+    pause_confirm_rounds: int = 2
     discover_interval_s: float = 86400.0  # 票池刷新周期：排行榜并轨 + stream 增量落库 + 修剪；0/null 关整个发现
     discover_candidates: int = 100        # 冷启动快照灌池的 top N（全新账本首次填充用）
     discover_universe_size: int = 5000    # 涓流评估的候选范围：按成交额降序前 N 名（修剪容量为其 4 倍）
@@ -305,6 +310,12 @@ class HealthConfig:
                 )
         self.auto_pause = bool(self.auto_pause)
         self.auto_resume = bool(self.auto_resume)
+        try:  # <1 无意义（0 轮确认 = 永不暂停），向 1 收敛而不是报错
+            self.pause_confirm_rounds = max(1, int(self.pause_confirm_rounds))
+        except (TypeError, ValueError):
+            raise ConfigError(
+                f"health.pause_confirm_rounds 应为整数，实际是 {self.pause_confirm_rounds!r}"
+            ) from None
         if self.discover_interval_s in (None, 0, 0.0):
             self.discover_interval_s = 0.0
         else:

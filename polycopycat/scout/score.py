@@ -18,6 +18,29 @@ from .metrics import DEFAULT_QUICK_WINDOW_S, TraderStats
 _DEAD_PRICE = 0.001
 _WON_PRICE = 0.999
 
+# 排除规则的稳定键：reasons 文案带具体数字（每轮都在变），键不变——引擎侧的巡检迟滞
+# 靠键做跨轮比对（「上一轮命中的是不是同一条规则」）。顺序与 evaluate 的判定顺序一致。
+# 改键名等于抹掉迟滞记忆（旧 strike 记录对不上），且要同步改 engine 的分类常量。
+REASON_KEYS = (
+    "insufficient_sample",   # 样本不足
+    "low_notional",          # 窗口成交额太小
+    "inactive",              # 长期不活跃
+    "quick_flip",            # 快进快出（做市/套利嫌疑）
+    "median_holding",        # 持仓中位过短，方向无法延迟复制
+    "slow_mm",               # 慢速做市/流动性提供
+    "bot_frequency",         # 频率过高疑似机器人
+    "judgeability",          # 配对卖出太少，战绩无法自证（只在招聘口径）
+    "unfollowable",          # 品类基本跟不了（只在发现/招聘口径）
+    "replay_loss",           # 回放已实现亏损
+    "low_win_rate",          # 胜率过低
+    "structural_win_rate",   # 胜率高得不像方向性交易（结构性套利）
+    "arb_single_leg",        # 跨场馆套利单腿指纹
+    "dead_drawdown",         # 持仓浮亏占成本过高（招聘口径的死仓判定）
+    # 以下两条只由 evaluate_health（考核口径）追加
+    "live_drawdown",         # 活仓浮亏占成本过高
+    "window_loss",           # 窗口净亏损
+)
+
 
 def wilson_lower_bound(wins: int, n: int, *, z: float = 1.96) -> float:
     """胜率的 Wilson 得分区间下界（默认 z=1.96，即 95% 置信）。
@@ -59,6 +82,11 @@ class ScoutConfig:
     max_trades_per_day: float = 100.0     # 频率上限（机器人嫌疑）
     min_realized_pnl: float = 0.0         # 回放盈亏下限
     min_pnl_sample: int = 3               # 盈亏判定所需的最少配对卖出数
+    # 窗口净亏损的实质性下限（只在考核口径 evaluate_health）：亏损绝对值超过这个数才算
+    # 「变质」。实证——主力目标 0x389a 曾因窗口净亏损 **-$1.56** 触发暂停（当时判据是
+    # 「< min_realized_pnl(0)」，等于任何一分钱的浮动都算亏），为一块五毛的窗口噪声停掉
+    # 累计贡献 +$91 的主力信号源，7 小时后又自动放回来。$50 以内的窗口波动按噪声看待。
+    min_window_loss_usdc: float = 50.0
     min_win_rate: float = 0.5             # 胜率下限
     min_win_sample: int = 10              # 胜率判定所需的最少配对卖出数
     max_win_rate: float = 0.95            # 胜率上限：大样本下高得离谱 = 结构性套利
@@ -125,6 +153,8 @@ class Verdict:
     eligible: bool
     score: float
     reasons: list[str] = field(default_factory=list)  # 排除原因（合格则为空）
+    # 与 reasons 平行同序的稳定规则键（取值见 REASON_KEYS）：文案给人看，键给机器看
+    reason_keys: list[str] = field(default_factory=list)
     stats: TraderStats | None = None
     exposure_usdc: float = 0.0    # 当前持仓成本
     unrealized_pnl: float = 0.0   # 当前持仓浮盈（按 curPrice 粗算）
@@ -136,6 +166,7 @@ class Verdict:
             "eligible": self.eligible,
             "score": round(self.score, 1),
             "reasons": self.reasons,
+            "reason_keys": self.reason_keys,
             "realized_pnl": round(s.realized_pnl, 2) if s else None,
             "win_rate": round(s.win_rate, 4) if s and s.win_rate is not None else None,
             "matched_sells": s.matched_sells if s else None,
@@ -169,7 +200,8 @@ def evaluate_health(
       max_unrealized_drawdown_ratio；
     - **窗口净盈亏**：死仓只追溯「本次回放窗口内买入后归零」的（老账
       不追溯），与回放已实现盈亏、窗口内未赎回的赢仓合并成窗口净
-      盈亏判亏损——补上回放看不见的结算亏损，且随窗口滚动可恢复。
+      盈亏判亏损——补上回放看不见的结算亏损，且随窗口滚动可恢复。判亏的门槛是
+      min_window_loss_usdc（不是「<0 即亏」），几十块的窗口噪声不动手。
       （已赎回的赢仓从持仓接口消失、无法计入，口径略偏保守。）
     """
     base_config = replace(
@@ -181,6 +213,7 @@ def evaluate_health(
     )
     verdict = evaluate(stats, positions, base_config, now=now)
     reasons = list(verdict.reasons)
+    keys = list(verdict.reason_keys)
     positions = positions or []
 
     live = [p for p in positions if p.cur_price > _DEAD_PRICE]
@@ -190,6 +223,7 @@ def evaluate_health(
         drawdown = live_unrealized / live_exposure
         if drawdown < -config.max_unrealized_drawdown_ratio:
             reasons.append(f"活仓浮亏占成本 {-drawdown:.0%}（当前被套）")
+            keys.append("live_drawdown")
 
     bought_in_window = {t.asset for t in tape if t.side == "BUY"}
     recent_dead = [
@@ -204,18 +238,20 @@ def evaluate_health(
     won_gain = sum(p.size * (p.cur_price - p.avg_price) for p in recent_won)
     window_pnl = stats.realized_pnl + won_gain - dead_cost
     pnl_sample = stats.matched_sells + len(recent_dead) + len(recent_won)
-    if pnl_sample >= config.min_pnl_sample and window_pnl < config.min_realized_pnl:
+    # 亏得「实质性」才算数：min_window_loss_usdc 以内的净亏当噪声（见字段注释的 -$1.56 实证）
+    if pnl_sample >= config.min_pnl_sample and window_pnl < -config.min_window_loss_usdc:
         reasons.append(
             f"窗口净亏损 ${window_pnl:,.2f}"
             f"（回放 {stats.realized_pnl:+,.2f}、近期归零 -{dead_cost:,.2f}、"
             f"未赎回盈利 +{won_gain:,.2f}）"
         )
+        keys.append("window_loss")
 
     if not reasons:
         return verdict  # 基础排除与两条考核规则都没命中
     return Verdict(
         address=stats.address, eligible=False, score=0.0, reasons=reasons,
-        stats=stats, exposure_usdc=verdict.exposure_usdc,
+        reason_keys=keys, stats=stats, exposure_usdc=verdict.exposure_usdc,
         unrealized_pnl=verdict.unrealized_pnl,
     )
 
@@ -231,31 +267,42 @@ def evaluate(
     exposure = sum(p.size * p.avg_price for p in positions or [])
     unrealized = sum(p.size * (p.cur_price - p.avg_price) for p in positions or [])
     reasons: list[str] = []
+    keys: list[str] = []
+
+    def exclude(key: str, text: str) -> None:
+        """记一条排除：文案给人看（带数字，每轮都变），键给机器看（跨轮比对用）。"""
+        reasons.append(text)
+        keys.append(key)
 
     if stats.n_trades < config.min_trades:
-        reasons.append(f"样本不足（窗口内仅 {stats.n_trades} 笔 < {config.min_trades}）")
+        exclude("insufficient_sample",
+                f"样本不足（窗口内仅 {stats.n_trades} 笔 < {config.min_trades}）")
     if stats.notional < config.min_notional_usdc:
-        reasons.append(
-            f"成交额太小（${stats.notional:,.0f} < ${config.min_notional_usdc:,.0f}）"
+        exclude(
+            "low_notional",
+            f"成交额太小（${stats.notional:,.0f} < ${config.min_notional_usdc:,.0f}）",
         )
     inactive_days = (now - stats.last_ts) / 86400 if stats.last_ts else float("inf")
     if inactive_days > config.max_inactive_days:
-        reasons.append(f"已 {inactive_days:.1f} 天不活跃（阈值 {config.max_inactive_days:.0f} 天）")
+        exclude("inactive",
+                f"已 {inactive_days:.1f} 天不活跃（阈值 {config.max_inactive_days:.0f} 天）")
     if (
         stats.matched_sells >= config.min_quick_sample
         and stats.quick_flip_ratio > config.max_quick_flip_ratio
     ):
-        reasons.append(
+        exclude(
+            "quick_flip",
             f"疑似做市/套利（{config.quick_window_s / 60:.0f} 分钟内快进快出占比 "
-            f"{stats.quick_flip_ratio:.0%}）"
+            f"{stats.quick_flip_ratio:.0%}）",
         )
     if (
         stats.matched_sells >= config.min_quick_sample
         and stats.median_holding_s < config.min_median_holding_s
     ):
-        reasons.append(
+        exclude(
+            "median_holding",
             f"持仓中位仅 {stats.median_holding_s / 60:.0f} 分钟，"
-            "方向无法延迟复制（速刷/做市）"
+            "方向无法延迟复制（速刷/做市）",
         )
     spread = stats.median_two_side_spread
     if (
@@ -264,45 +311,50 @@ def evaluate(
         and spread is not None
         and spread <= config.mm_thin_spread
     ):
-        reasons.append(
+        exclude(
+            "slow_mm",
             f"疑似慢速做市/流动性提供（{stats.churn_notional_ratio:.0%} 成交额在同一 token "
-            f"反复双向循环、点差仅 {spread:.3f}——吃价差而非看方向）"
+            f"反复双向循环、点差仅 {spread:.3f}——吃价差而非看方向）",
         )
     if stats.trades_per_day > config.max_trades_per_day:
-        reasons.append(
+        exclude(
+            "bot_frequency",
             f"频率过高疑似机器人（{stats.trades_per_day:.0f} 笔/天 "
-            f"> {config.max_trades_per_day:.0f}）"
+            f"> {config.max_trades_per_day:.0f}）",
         )
     if stats.matched_sells < config.min_judgeable_sells:
-        reasons.append(
+        exclude(
+            "judgeability",
             f"配对卖出仅 {stats.matched_sells} 笔（< {config.min_judgeable_sells}），"
-            "战绩无法自证（纯买入/撒币账户）"
+            "战绩无法自证（纯买入/撒币账户）",
         )
     if (
         config.unfollowable_title_patterns
         and stats.unfollowable_buy_ratio > config.max_unfollowable_ratio
     ):
-        reasons.append(
+        exclude(
+            "unfollowable",
             f"成交带 {stats.unfollowable_buy_ratio:.0%} 的买入在被过滤品类"
-            "（比赛盘/日内盘等），可跟信号不足"
+            "（比赛盘/日内盘等），可跟信号不足",
         )
     if stats.matched_sells >= config.min_pnl_sample and stats.realized_pnl < config.min_realized_pnl:
-        reasons.append(f"回放已实现亏损（${stats.realized_pnl:,.2f}）")
+        exclude("replay_loss", f"回放已实现亏损（${stats.realized_pnl:,.2f}）")
     win_rate = stats.win_rate
     if (
         win_rate is not None
         and stats.matched_sells >= config.min_win_sample
         and win_rate < config.min_win_rate
     ):
-        reasons.append(f"胜率过低（{win_rate:.0%} < {config.min_win_rate:.0%}）")
+        exclude("low_win_rate", f"胜率过低（{win_rate:.0%} < {config.min_win_rate:.0%}）")
     if (
         win_rate is not None
         and stats.matched_sells >= config.max_win_rate_sample
         and win_rate > config.max_win_rate
     ):
-        reasons.append(
+        exclude(
+            "structural_win_rate",
             f"胜率 {win_rate:.0%}×{stats.matched_sells} 笔，高得不像方向性交易"
-            "（疑似结构性套利）"
+            "（疑似结构性套利）",
         )
     if (
         win_rate is not None
@@ -310,22 +362,25 @@ def evaluate(
         and win_rate >= config.arb_min_win_rate
         and stats.high_close_ratio >= config.arb_min_high_close_ratio
     ):
-        reasons.append(
+        exclude(
+            "arb_single_leg",
             f"疑似跨场馆套利单腿（胜率 {win_rate:.0%}、"
             f"{stats.high_close_ratio:.0%} 的卖出贴近1.0平仓、几乎不割肉；"
-            "输腿在别处，本钱包只见赢腿）"
+            "输腿在别处，本钱包只见赢腿）",
         )
     if exposure >= config.min_exposure_for_drawdown_usdc:
         drawdown = unrealized / exposure
         if drawdown < -config.max_unrealized_drawdown_ratio:
-            reasons.append(
-                f"持仓浮亏占成本 {-drawdown:.0%}（疑似大量死仓/只认盈不认亏）"
+            exclude(
+                "dead_drawdown",
+                f"持仓浮亏占成本 {-drawdown:.0%}（疑似大量死仓/只认盈不认亏）",
             )
 
     if reasons:
         return Verdict(
             address=stats.address, eligible=False, score=0.0, reasons=reasons,
-            stats=stats, exposure_usdc=exposure, unrealized_pnl=unrealized,
+            reason_keys=keys, stats=stats, exposure_usdc=exposure,
+            unrealized_pnl=unrealized,
         )
 
     # 打分（满分 100）= ROI 30 + Wilson胜率 20 + 可跟性 25（持仓 15 + 极端价 10）

@@ -38,6 +38,24 @@ logger = logging.getLogger(__name__)
 
 _STOP = object()
 
+# ---- 健康巡检的规则分类（键取值见 scout.score.REASON_KEYS，与 Verdict.reason_keys 对齐）----
+# 立停键：结构性或单调性的判据，噪声不敏感——样本数/成交额/活跃天数这类要么达标要么不达标，
+# 套利单腿与结构性胜率是画像本身不对，窗口净亏损有 min_window_loss_usdc 的实质性下限兜底
+# （超过下限就不再是噪声）。命中即刻暂停，不等下一轮。
+_IMMEDIATE_PAUSE_KEYS = frozenset({
+    "structural_win_rate", "arb_single_leg", "window_loss", "inactive",
+    "insufficient_sample", "low_notional", "replay_loss", "dead_drawdown",
+    "unfollowable", "judgeability",
+})
+# 迟滞键：判定值贴着阈值来回抖的规则（持仓中位、胜率、快进快出占比、浮亏比例……），
+# 一两笔成交就能把它推过界。实证：主力目标 0x389a 四天 5 次状态切换、0xcaf5 卡在
+# 「持仓中位 60 分钟」边界三天 3 次切换——巡检该杀的都杀了，问题只是边界噪声也触发。
+# 这类要连续 health.pause_confirm_rounds 轮命中同一条键才暂停。
+_HYSTERESIS_KEYS = frozenset({
+    "quick_flip", "slow_mm", "median_holding", "bot_frequency",
+    "low_win_rate", "live_drawdown",
+})
+
 
 def _short(text: str) -> str:
     return f"{text[:6]}…{text[-4:]}" if len(text) > 12 else text
@@ -174,6 +192,8 @@ class CopyEngine:
         # 强制离场两轮确认的待确认 token（内存态，不持久化；重启后重新数两轮可接受）
         self._pending_force_exit: set[str] = set()
         self._health_paused: set[str] = set()   # 由健康巡检暂停的目标（区别于手动 paused）
+        # 迟滞记账：{地址: {迟滞键: 连续命中轮数}}，持久化在账本 state 表（重启不清零）
+        self._health_strikes: dict[str, dict[str, int]] = {}
         # 巡检/发现计时用墙钟并持久化在账本 state 表：重启接着算，不从零
         self._last_health_check = time.time()
         self._last_discover = time.time()
@@ -199,7 +219,7 @@ class CopyEngine:
         self._load_persisted_state()
 
     def _load_persisted_state(self) -> None:
-        """从账本恢复巡检暂停名单与巡检/发现计时（重启不清、不重置）。"""
+        """从账本恢复巡检暂停名单、迟滞记账与巡检/发现计时（重启不清、不重置）。"""
         now = time.time()
 
         def load_ts(key: str) -> float:
@@ -232,8 +252,35 @@ class CopyEngine:
                 len(restored), ", ".join(_short(a) for a in restored),
             )
 
+        raw = self._ledger.get_state("health_strikes")
+        try:
+            strikes = json.loads(raw) if raw else {}
+        except ValueError:
+            strikes = {}
+        for address, entry in (strikes if isinstance(strikes, dict) else {}).items():
+            address = str(address).lower()
+            if address not in self._targets or not isinstance(entry, dict):
+                continue  # 目标已移除或条目损坏：陈旧记账直接丢
+            counts = {
+                str(key): int(rounds) for key, rounds in entry.items()
+                if isinstance(rounds, (int, float)) and rounds > 0
+            }
+            if counts:
+                self._health_strikes[address] = counts
+
     def _persist_health_paused(self) -> None:
         self._ledger.set_state("health_paused", json.dumps(sorted(self._health_paused)))
+
+    def _set_health_strikes(self, address: str, streaks: dict[str, int]) -> None:
+        """写入某目标本轮的迟滞连续轮数（空 dict = 清空该目标的记账），并落库。
+
+        清空的时机：本轮考核合格、已因此暂停（复跟后重新数）、目标被解聘。
+        """
+        if streaks:
+            self._health_strikes[address] = streaks
+        elif self._health_strikes.pop(address, None) is None:
+            return  # 本来就没有记账：不必写库
+        self._ledger.set_state("health_strikes", json.dumps(self._health_strikes, sort_keys=True))
 
     # ---- 对外接口 ----
 
@@ -788,6 +835,11 @@ class CopyEngine:
         手动暂停（配置 paused=true 且非巡检所为）的目标不碰；数据拉取失败
         跳过该目标（绝不因网络抖动误停）。
 
+        暂停带迟滞：立停键（_IMMEDIATE_PAUSE_KEYS）命中即停，迟滞键
+        （_HYSTERESIS_KEYS）要连续 health.pause_confirm_rounds 轮命中同一条才停，
+        首轮只记账。复跟**不**加迟滞——合格即放。快放慢停是刻意的不对称：停错的
+        代价是错过这段时间的全部信号，放错的代价有下一轮巡检兜底。
+
         零跟单率解聘（_dismiss_idle_recruits）也挂在这个节拍上——它不需要拉接口，
         只是没必要为它单开一路计时。故 check_interval_s=0 关掉巡检时解聘也一并关掉。
         """
@@ -799,6 +851,7 @@ class CopyEngine:
         from ..scout.score import evaluate_health
 
         scout_config = ScoutConfig()
+        confirm_rounds = self.config.health.pause_confirm_rounds
         for index, (address, target) in enumerate(self._targets.items()):
             if target.paused and address not in self._health_paused:
                 continue  # 手动暂停的目标，巡检不越权
@@ -815,6 +868,7 @@ class CopyEngine:
             verdict = evaluate_health(stats, positions, tape, scout_config)
 
             if verdict.eligible:
+                self._set_health_strikes(address, {})  # 合格：迟滞连续轮数归零，下次从头数
                 if address in self._health_paused and self.config.health.auto_resume:
                     target.paused = False
                     self._health_paused.discard(address)
@@ -830,16 +884,43 @@ class CopyEngine:
             reasons = "；".join(verdict.reasons)
             if address in self._health_paused:
                 logger.info("健康巡检：%s 仍不合格（%s），维持暂停", _short(address), reasons)
-            elif self.config.health.auto_pause:
+                continue
+
+            keys = set(verdict.reason_keys)
+            pending = keys & _HYSTERESIS_KEYS
+            # 立停：命中任一非迟滞键。写成「补集」而不是「命中 _IMMEDIATE_PAUSE_KEYS」，
+            # 将来新增规则忘了分类也默认立停；理论上不该出现的无键命中同样按立停兜底。
+            immediate = not keys or bool(keys - _HYSTERESIS_KEYS)
+            previous = self._health_strikes.get(address, {})
+            # 本轮命中的迟滞键连续轮数 +1；上轮命中、本轮没命中的键不写回，自然归零
+            streaks = {key: previous.get(key, 0) + 1 for key in pending}
+            confirmed = max((n for n in streaks.values() if n >= confirm_rounds), default=0)
+
+            if not immediate and not confirmed:
+                self._set_health_strikes(address, streaks)
+                logger.debug(
+                    "健康巡检：%s 命中边界规则 %s（%s），第 %d/%d 轮，本轮先记不停",
+                    _short(address), "/".join(sorted(pending)), reasons,
+                    max(streaks.values()), confirm_rounds,
+                )
+                continue
+            if confirmed > 1 and not immediate:
+                # 只有真的等过（confirm_rounds=1 时没等）才写后缀，「连续 1 轮」是废话
+                reasons += f"（连续 {confirmed} 轮确认）"
+
+            if self.config.health.auto_pause:
                 target.paused = True
                 self._health_paused.add(address)
                 self._persist_health_paused()
+                self._set_health_strikes(address, {})  # 已暂停：记账清零，复跟后重新数
                 self._ledger.record_event("health_pause", address, reasons)
                 self._notifier.send(
                     f"⚠️ 健康巡检：{_short(address)} 命中排除规则（{reasons}），"
                     "已自动暂停跟单（镜像继续维护，恢复合格自动复跟）"
                 )
             else:
+                # 只通知不暂停：目标仍在跟，迟滞记账照记（下轮仍命中就继续累加、继续提醒）
+                self._set_health_strikes(address, streaks)
                 self._notifier.send(
                     f"⚠️ 健康巡检：{_short(address)} 命中排除规则（{reasons}），"
                     "建议人工复查（auto_pause 已关闭，仍在跟单）"
@@ -887,6 +968,7 @@ class CopyEngine:
             if address in self._health_paused:
                 self._health_paused.discard(address)
                 self._persist_health_paused()
+            self._set_health_strikes(address, {})  # 迟滞记账一并清掉，回招后从头数
             dismissed[address] = now
             self._ledger.record_event("recruit_dismiss", address, detail)
             self._notifier.send(

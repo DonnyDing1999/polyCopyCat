@@ -476,3 +476,199 @@ def test_manual_config_pause_not_hijacked_by_state(tmp_path):
     assert ADDR_B not in engine._health_paused
     assert engine._targets[ADDR_B].paused is True
     ledger1.close()
+
+
+# ---- 巡检迟滞：边界规则两轮确认，结构性规则照旧立停 ----
+
+def boundary_tape(wallet, markets=12, hold_s=1800, n_win=10, size=500):
+    """只命中「持仓中位过短」这一条迟滞键的成交带，其余规则全部合格。
+
+    12 笔配对卖出、持仓中位 30 分钟（< 1 小时阈值）、10 赢 2 亏（胜率 83%，避开胜率闸
+    与套利指纹）、成交摊在 48 天里（避开频率闸）。size 调小即可再叠一条 low_notional
+    立停键，用来验证「混合命中时立停优先」。
+    """
+    now = int(time.time())
+    tape = []
+    for i in range(markets):
+        base = now - (markets - i) * 4 * 86400
+        sell_price = 0.55 if i < n_win else 0.30
+        tape.append(Trade(proxy_wallet=wallet, side="BUY", asset=f"s{i}", condition_id=f"0xs{i}",
+                          size=size, price=0.40, timestamp=base, title=f"S{i}", outcome="Yes",
+                          transaction_hash=f"0xsb{i}"))
+        tape.append(Trade(proxy_wallet=wallet, side="SELL", asset=f"s{i}", condition_id=f"0xs{i}",
+                          size=size, price=sell_price, timestamp=base + hold_s, title=f"S{i}",
+                          outcome="Yes", transaction_hash=f"0xss{i}"))
+    return tape
+
+
+def test_rule_classification_partitions_the_vocabulary():
+    """两个分类常量必须正好切分 scout 的键词表：漏一个键就等于漏一条规则。"""
+    from polycopycat.engine.engine import _HYSTERESIS_KEYS, _IMMEDIATE_PAUSE_KEYS
+    from polycopycat.scout.score import REASON_KEYS
+
+    assert _IMMEDIATE_PAUSE_KEYS | _HYSTERESIS_KEYS == set(REASON_KEYS)
+    assert not (_IMMEDIATE_PAUSE_KEYS & _HYSTERESIS_KEYS)
+
+
+def test_boundary_rule_first_round_only_records_strike():
+    data = FakeDataClient(tapes={ADDR_A: healthy_tape(ADDR_A), ADDR_B: boundary_tape(ADDR_B)})
+    engine, notifier = make_engine(data)
+    engine.check_targets_health()
+    assert engine._targets[ADDR_B].paused is False        # 首轮不停
+    assert engine._health_strikes[ADDR_B] == {"median_holding": 1}
+    assert not any("0xbbbb" in m for m in notifier.messages)  # 也不打扰
+    assert json.loads(engine._ledger.get_state("health_strikes")) == {
+        ADDR_B: {"median_holding": 1}
+    }
+
+
+def test_boundary_rule_pauses_on_second_consecutive_round():
+    data = FakeDataClient(tapes={ADDR_A: healthy_tape(ADDR_A), ADDR_B: boundary_tape(ADDR_B)})
+    engine, notifier = make_engine(data)
+    engine.check_targets_health()
+    engine.check_targets_health()
+    assert engine._targets[ADDR_B].paused is True
+    assert ADDR_B in engine._health_paused
+    assert any("自动暂停" in m and "连续 2 轮确认" in m for m in notifier.messages)
+    # 暂停后记账清零：复跟以后重新数
+    assert ADDR_B not in engine._health_strikes
+    summary = engine._ledger.target_event_summary()
+    assert summary[ADDR_B]["pauses"] == 1
+
+
+def test_boundary_strike_resets_after_a_healthy_round():
+    data = FakeDataClient(tapes={ADDR_A: healthy_tape(ADDR_A), ADDR_B: boundary_tape(ADDR_B)})
+    engine, _ = make_engine(data)
+    engine.check_targets_health()                      # 第 1 轮：记账
+    data.tapes[ADDR_B] = healthy_tape(ADDR_B)
+    engine.check_targets_health()                      # 合格：连续计数归零
+    assert ADDR_B not in engine._health_strikes
+    data.tapes[ADDR_B] = boundary_tape(ADDR_B)
+    engine.check_targets_health()                      # 又是第 1 轮，不该停
+    assert engine._targets[ADDR_B].paused is False
+    assert engine._health_strikes[ADDR_B] == {"median_holding": 1}
+    engine.check_targets_health()                      # 连上第 2 轮才停
+    assert engine._targets[ADDR_B].paused is True
+
+
+def test_immediate_key_pauses_on_first_round():
+    # 空成交带 = 样本不足/成交额太小/长期不活跃，全是立停键：不等第二轮
+    data = FakeDataClient(tapes={ADDR_A: healthy_tape(ADDR_A), ADDR_B: []})
+    engine, notifier = make_engine(data)
+    engine.check_targets_health()
+    assert engine._targets[ADDR_B].paused is True
+    assert not any("轮确认" in m for m in notifier.messages)  # 立停不带确认后缀
+    assert ADDR_B not in engine._health_strikes
+
+
+def test_immediate_key_wins_when_mixed_with_boundary_hit():
+    # 同时命中 low_notional（立停）与 median_holding（迟滞）→ 立停优先，首轮即停
+    data = FakeDataClient(tapes={
+        ADDR_A: healthy_tape(ADDR_A), ADDR_B: boundary_tape(ADDR_B, size=5),
+    })
+    engine, notifier = make_engine(data)
+    engine.check_targets_health()
+    assert engine._targets[ADDR_B].paused is True
+    assert ADDR_B not in engine._health_strikes
+    assert any("成交额太小" in m and "轮确认" not in m for m in notifier.messages)
+
+
+def test_confirm_rounds_one_restores_pre_hysteresis_behaviour():
+    data = FakeDataClient(tapes={ADDR_A: healthy_tape(ADDR_A), ADDR_B: boundary_tape(ADDR_B)})
+    engine, notifier = make_engine(data, pause_confirm_rounds=1)
+    engine.check_targets_health()
+    assert engine._targets[ADDR_B].paused is True
+    assert any("自动暂停" in m for m in notifier.messages)
+    assert not any("轮确认" in m for m in notifier.messages)  # 1 轮 = 没有迟滞可言
+
+
+def test_confirm_rounds_three_needs_three_consecutive_rounds():
+    data = FakeDataClient(tapes={ADDR_A: healthy_tape(ADDR_A), ADDR_B: boundary_tape(ADDR_B)})
+    engine, notifier = make_engine(data, pause_confirm_rounds=3)
+    engine.check_targets_health()
+    engine.check_targets_health()
+    assert engine._targets[ADDR_B].paused is False
+    assert engine._health_strikes[ADDR_B] == {"median_holding": 2}
+    engine.check_targets_health()
+    assert engine._targets[ADDR_B].paused is True
+    assert any("连续 3 轮确认" in m for m in notifier.messages)
+
+
+def test_hysteresis_strikes_survive_restart(tmp_path):
+    """重启不清零：上一轮的 strike 记在账本里，重启后第二轮照样能确认。"""
+    db = tmp_path / "l.sqlite3"
+    data = FakeDataClient(tapes={ADDR_A: healthy_tape(ADDR_A), ADDR_B: boundary_tape(ADDR_B)})
+    ledger1 = Ledger(db)
+    engine1, _ = make_engine_with_ledger(data, ledger1)
+    engine1.check_targets_health()                     # 第 1 轮：记账并落库
+    assert engine1._targets[ADDR_B].paused is False
+    ledger1.close()
+
+    ledger2 = Ledger(db)
+    engine2, notifier2 = make_engine_with_ledger(data, ledger2)
+    assert engine2._health_strikes == {ADDR_B: {"median_holding": 1}}
+    engine2.check_targets_health()                     # 接着数第 2 轮 → 暂停
+    assert engine2._targets[ADDR_B].paused is True
+    assert any("连续 2 轮确认" in m for m in notifier2.messages)
+    ledger2.close()
+
+
+def test_restart_drops_strikes_of_removed_targets(tmp_path):
+    db = tmp_path / "l.sqlite3"
+    ledger1 = Ledger(db)
+    ledger1.set_state("health_strikes", json.dumps({
+        ADDR_B: {"median_holding": 1}, NEW1: {"low_win_rate": 1},  # NEW1 已不在跟
+    }))
+    data = FakeDataClient(tapes={ADDR_A: healthy_tape(ADDR_A), ADDR_B: boundary_tape(ADDR_B)})
+    engine, _ = make_engine_with_ledger(data, ledger1)
+    assert engine._health_strikes == {ADDR_B: {"median_holding": 1}}
+    ledger1.close()
+
+
+def test_eligible_round_clears_recorded_strikes():
+    data = FakeDataClient(tapes={ADDR_A: healthy_tape(ADDR_A), ADDR_B: healthy_tape(ADDR_B)})
+    engine, _ = make_engine(data)
+    engine._set_health_strikes(ADDR_B, {"median_holding": 1})
+    engine.check_targets_health()
+    assert ADDR_B not in engine._health_strikes
+    assert json.loads(engine._ledger.get_state("health_strikes")) == {}
+
+
+def test_resume_is_immediate_and_restarts_the_count():
+    """复跟不加迟滞（合格即放），复跟后再命中边界键要重新数两轮。"""
+    data = FakeDataClient(tapes={ADDR_A: healthy_tape(ADDR_A), ADDR_B: boundary_tape(ADDR_B)})
+    engine, notifier = make_engine(data)
+    engine.check_targets_health()
+    engine.check_targets_health()
+    assert engine._targets[ADDR_B].paused is True
+
+    data.tapes[ADDR_B] = healthy_tape(ADDR_B)
+    engine.check_targets_health()                      # 一轮合格就复跟
+    assert engine._targets[ADDR_B].paused is False
+    assert any("自动复跟" in m for m in notifier.messages)
+    assert ADDR_B not in engine._health_strikes
+
+    data.tapes[ADDR_B] = boundary_tape(ADDR_B)
+    engine.check_targets_health()
+    assert engine._targets[ADDR_B].paused is False     # 从第 1 轮重新数
+    assert engine._health_strikes[ADDR_B] == {"median_holding": 1}
+
+
+def test_auto_pause_off_still_waits_for_confirmation():
+    data = FakeDataClient(tapes={ADDR_A: healthy_tape(ADDR_A), ADDR_B: boundary_tape(ADDR_B)})
+    engine, notifier = make_engine(data, auto_pause=False)
+    engine.check_targets_health()
+    assert not any("0xbbbb" in m for m in notifier.messages)   # 首轮连提醒都不发
+    engine.check_targets_health()
+    assert engine._targets[ADDR_B].paused is False             # 仍不暂停（auto_pause 关）
+    assert any("人工复查" in m and "连续 2 轮确认" in m for m in notifier.messages)
+
+
+def test_dismiss_clears_health_strikes(tmp_path):
+    engine, _, led = make_recruit_engine(tmp_path)
+    engine._set_health_strikes(RECRUIT, {"median_holding": 1})
+    seed_signals(led, RECRUIT, 50)
+    engine._dismiss_idle_recruits()
+    assert RECRUIT not in engine._targets
+    assert RECRUIT not in engine._health_strikes
+    assert json.loads(led.get_state("health_strikes")) == {}

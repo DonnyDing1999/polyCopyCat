@@ -3,6 +3,7 @@ import time
 from polycopycat.models import Position, Trade
 from polycopycat.scout.metrics import replay
 from polycopycat.scout.score import (
+    REASON_KEYS,
     ScoutConfig,
     evaluate,
     evaluate_health,
@@ -617,3 +618,141 @@ def test_unfollowable_gate_not_applied_to_health():
     config = _followability_config()
     assert not evaluate(stats, [], config, now=NOW).eligible
     assert evaluate_health(stats, [], tape, config, now=NOW).eligible
+
+
+# ---- 稳定规则键（reason_keys）：文案会变、键不变，引擎侧的巡检迟滞靠它跨轮比对 ----
+
+def test_reason_keys_parallel_and_ordered_with_reasons():
+    """每条排除都带一个键，与文案平行同序，且都在 REASON_KEYS 词表里。"""
+    stats = replay(ADDR, tape_winner(n_markets=2, size=5))  # 样本/成交额/可判性三条
+    verdict = evaluate(stats, [], ScoutConfig(), now=NOW)
+    assert not verdict.eligible
+    assert verdict.reason_keys == ["insufficient_sample", "low_notional", "judgeability"]
+    assert len(verdict.reason_keys) == len(verdict.reasons)
+    assert "样本不足" in verdict.reasons[0]
+    assert "成交额太小" in verdict.reasons[1]
+    assert "无法自证" in verdict.reasons[2]
+    assert set(verdict.reason_keys) <= set(REASON_KEYS)
+
+
+def test_reason_keys_empty_when_eligible_and_exposed_in_to_dict():
+    stats = replay(ADDR, tape_winner())
+    verdict = evaluate(stats, [], ScoutConfig(), now=NOW)
+    assert verdict.eligible and verdict.reason_keys == []
+    assert verdict.to_dict()["reason_keys"] == []
+
+    excluded = evaluate(replay(ADDR, tape_winner(n_markets=2)), [], ScoutConfig(), now=NOW)
+    assert excluded.to_dict()["reason_keys"] == excluded.reason_keys
+
+
+def test_every_recruit_rule_reports_its_key():
+    """逐条造命中场景：招聘口径的每个键都真有规则会产出（词表不空挂、不写错名）。"""
+    cases = {
+        "insufficient_sample": replay(ADDR, tape_winner(n_markets=2)),
+        "low_notional": replay(ADDR, tape_winner(size=5)),
+        "inactive": _stats_inactive(),
+        "quick_flip": replay(ADDR, _tape_market_maker(ADDR, n_tokens=3, cycles=3)),
+        "median_holding": replay(ADDR, _tape_speed(ADDR, 12, hold_s=1800, n_win=10)),
+        "slow_mm": replay(ADDR, _tape_market_maker(ADDR, n_tokens=15, cycles=3, spread=0.03)),
+        "bot_frequency": _stats_bot(),
+        "judgeability": replay(ADDR, tape_winner(n_markets=2)),
+        "replay_loss": replay(ADDR, tape_winner(buy=0.55, sell=0.40)),
+        "low_win_rate": _stats_low_win_rate(),
+        "structural_win_rate": replay(ADDR, tape_winner(n_markets=60)),
+        "arb_single_leg": replay(ADDR, _tape_high_close(ADDR, 30, sell_price=0.95)),
+    }
+    seen = set()
+    for key, stats in cases.items():
+        verdict = evaluate(stats, [], ScoutConfig(), now=NOW)
+        assert key in verdict.reason_keys, (key, verdict.reasons)
+        seen |= set(verdict.reason_keys)
+    # 另两条要靠持仓/配置才触发
+    dead = evaluate(
+        replay(ADDR, tape_winner()),
+        [_pos("tok1", 1000, 0.50, 0.01, wallet=ADDR)], ScoutConfig(), now=NOW,
+    )
+    assert "dead_drawdown" in dead.reason_keys
+    unfollowable = replay(ADDR, tape_winner())
+    unfollowable.unfollowable_buy_ratio = 1.0
+    unfollowable_keys = evaluate(unfollowable, [], _followability_config(), now=NOW).reason_keys
+    assert "unfollowable" in unfollowable_keys
+    seen |= set(dead.reason_keys) | set(unfollowable_keys)
+    # 招聘口径应该覆盖词表里除考核专属两条以外的全部键
+    assert set(REASON_KEYS) - seen == {"live_drawdown", "window_loss"}
+    assert seen <= set(REASON_KEYS)
+
+
+def _stats_inactive():
+    stats = replay(ADDR, tape_winner())
+    stats.last_ts = NOW - 30 * DAY
+    return stats
+
+
+def _stats_bot():
+    tape = [Trade(proxy_wallet=ADDR, side="BUY", asset=f"t{i}", condition_id=f"0xc{i}",
+                  size=100, price=0.5, timestamp=NOW - 3600 + i * 20,
+                  transaction_hash=f"0x{i}")
+            for i in range(120)]
+    return replay(ADDR, tape)
+
+
+def _stats_low_win_rate():
+    tape = tape_winner(n_markets=5, buy=0.40, sell=0.55) + tape_winner(
+        n_markets=7, buy=0.55, sell=0.40
+    )
+    for i, t in enumerate(tape[10:]):
+        object.__setattr__(t, "asset", f"tokx{i // 2}")
+        object.__setattr__(t, "condition_id", f"0xcx{i // 2}")
+    return replay(ADDR, tape)
+
+
+# ---- 窗口净亏损的实质性下限（考核口径）：-$1.56 停掉主力目标的直接修复 ----
+
+def _health_window_stats(wallet, assets=("d1", "d2", "d3")):
+    tape = _tape_with_assets(wallet, list(assets))
+    return replay(wallet, tape), tape
+
+
+def test_window_loss_ignores_noise_below_threshold():
+    """净亏 -$49 属噪声不触发，-$51 才触发（默认下限 $50）。"""
+    wallet = "0x" + "a" * 40
+    stats, tape = _health_window_stats(wallet)
+    near = [_pos("d1", 30, 0.5, 0.0), _pos("d2", 30, 0.5, 0.0), _pos("d3", 38, 0.5, 0.0)]
+    verdict = evaluate_health(stats, near, tape, ScoutConfig())
+    assert verdict.eligible, verdict.reasons          # -$49：不动手
+
+    over = near[:2] + [_pos("d3", 42, 0.5, 0.0)]      # -$51
+    verdict = evaluate_health(stats, over, tape, ScoutConfig())
+    assert not verdict.eligible
+    assert verdict.reason_keys == ["window_loss"]
+    assert any("窗口净亏损" in r for r in verdict.reasons)
+
+
+def test_window_loss_threshold_configurable():
+    wallet = "0x" + "a" * 40
+    stats, tape = _health_window_stats(wallet)
+    near = [_pos("d1", 30, 0.5, 0.0), _pos("d2", 30, 0.5, 0.0), _pos("d3", 38, 0.5, 0.0)]
+    tight = evaluate_health(stats, near, tape, ScoutConfig(min_window_loss_usdc=10.0))
+    assert not tight.eligible                          # 下限调到 $10 → -$49 就该停
+    assert tight.reason_keys == ["window_loss"]
+    loose = evaluate_health(stats, near, tape, ScoutConfig(min_window_loss_usdc=1000.0))
+    assert loose.eligible, loose.reasons
+
+
+def test_health_reason_keys_cover_base_and_health_rules():
+    """考核口径既透传基础规则的键，也带自己追加的两条，且平行同序。"""
+    wallet = "0x" + "a" * 40
+    base = evaluate_health(replay(wallet, []), [], [], ScoutConfig())
+    assert base.reason_keys == ["insufficient_sample", "low_notional", "inactive"]
+    assert len(base.reason_keys) == len(base.reasons)
+
+    tape = _tape_with_assets(wallet, ["deep1", "d1", "d2", "d3"])
+    stats = replay(wallet, tape)
+    positions = [
+        _pos("deep1", 2000, 0.5, 0.2),   # 活仓成本 $1000、浮亏 60%
+        _pos("d1", 200, 0.5, 0.0), _pos("d2", 200, 0.5, 0.0), _pos("d3", 200, 0.5, 0.0),
+    ]
+    verdict = evaluate_health(stats, positions, tape, ScoutConfig())
+    assert verdict.reason_keys == ["live_drawdown", "window_loss"]
+    assert "活仓浮亏" in verdict.reasons[0] and "窗口净亏损" in verdict.reasons[1]
+    assert set(verdict.reason_keys) <= set(REASON_KEYS)

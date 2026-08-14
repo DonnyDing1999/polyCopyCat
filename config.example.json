@@ -49,6 +49,7 @@
     "check_interval_s": 21600,
     "auto_pause": true,
     "auto_resume": true,
+    "pause_confirm_rounds": 2,
     "discover_interval_s": 86400,
     "discover_candidates": 100,
     "discover_universe_size": 5000,
