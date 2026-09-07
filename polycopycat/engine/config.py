@@ -109,6 +109,13 @@ class FilterConfig:
     min_days_to_resolution: float | None = None
     follow_sells: bool = True               # 是否跟随卖出（需要持仓镜像）
     skip_title_patterns: list[str] = field(default_factory=list)  # 市场标题命中即不跟（短期盘）
+    # 仅对 BUY：市场标签（CLOB /markets 返回的 tags）命中即不跟；空数组=关闭。
+    # 实证——四个「元数据挂远期结束日期、实际当天结算」的比赛日/直播盘钻过了期限闸
+    # （Liberec 乒乓、利物浦、Arsenal 让分、Fortnite 直播盘），每次事后补一条标题关键词
+    # 是打地鼠。Polymarket 自己的标签体系就是现成的判别器：单场比赛盘带 Games、直播娱乐盘
+    # 带 Esports/twitch/stream/gaming，而赛事期货（Super Bowl / US Open / UCL）两者都不带。
+    # 按整个标签精确比对（不分大小写），不做子串——"stream" 是完整标签，子串会误伤。
+    blocked_tags: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.min_target_notional_usdc = _positive(
@@ -139,6 +146,12 @@ class FilterConfig:
         # 统一小写，匹配时不分大小写；空串忽略
         self.skip_title_patterns = [
             str(p).lower() for p in self.skip_title_patterns if str(p).strip()
+        ]
+        if not isinstance(self.blocked_tags, list):
+            raise ConfigError("filters.blocked_tags 应为字符串数组")
+        # 同上归一：统一小写、去掉两端空白、空串忽略（比对时按整个标签精确匹配）
+        self.blocked_tags = [
+            str(t).strip().lower() for t in self.blocked_tags if str(t).strip()
         ]
 
 

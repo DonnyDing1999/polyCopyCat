@@ -421,6 +421,134 @@ def test_holding_sell_bypasses_age_gate_end_to_end(rig):
     assert any("跟随卖出" in m for m in notifier.messages)
 
 
+# ---- 特性3：BUY 市场标签品类闸（filters.blocked_tags）----
+
+# 真实标签形态（2026-09 实测）：踩雷的比赛日/直播盘 vs 绝不能误伤的赛事期货
+TAGS_LIBEREC = ("Sports", "Tennis", "Games")                       # 乒乓单场 -$19.7
+TAGS_ARSENAL = ("Sports", "Soccer", "Games", "FA Community Shield")  # 让分盘 -$12
+TAGS_FORTNITE = ("Sports", "gaming", "Esports", "twitch", "stream",
+                 "Fortnite", "Minecraft", "Lacy & Marlon")          # 直播盘 -$4.7
+TAGS_ALCARAZ = ("Sports", "Tennis", "US Open", "ATP")               # 网球期货
+TAGS_CHIEFS = ("Sports", "football", "NFL", "Super Bowl", "Team Futures")
+TAGS_UCL = ("Sports", "Champions League", "Soccer", "UCL")
+
+BLOCKED = ["games", "esports", "twitch", "stream", "gaming"]
+
+
+def _market_with_tags(tags, days_from_now=30.0):
+    """带标签的长线市场（期限闸放行，只考察品类闸）。"""
+    return MarketInfo(
+        condition_id="0xcond", tick_size=0.01, min_size=5.0,
+        neg_risk=False, accepting_orders=True, closed=False,
+        end_ts=time.time() + days_from_now * 86400, tags=tuple(tags),
+    )
+
+
+def _detail(ledger):
+    return ledger._conn.execute("SELECT detail FROM signals LIMIT 1").fetchone()["detail"]
+
+
+def submit_batch_sync(engine, trades):
+    """一批信号一次处理：同目标 + 同 token + 同方向会并成一组。"""
+    engine._process_batch([
+        Signal(trade=t, target=engine._targets[t.proxy_wallet], received_at=time.time())
+        for t in trades
+    ])
+
+
+@pytest.mark.parametrize("tags, hit", [
+    (TAGS_LIBEREC, "games"),      # 单场比赛盘
+    (TAGS_ARSENAL, "games"),
+    (TAGS_FORTNITE, "esports"),   # 直播娱乐盘（多标签命中，文案取首个见下方专测）
+])
+def test_buy_blocked_by_market_tags(rig, tags, hit):
+    engine, ledger, notifier, clob = rig
+    engine.config.filters.blocked_tags = list(BLOCKED)
+    clob.market = _market_with_tags(tags)
+    submit_sync(engine, make_trade(tx="0xg1"))
+    assert ledger.signal_counts() == {"filtered": 1}
+    assert ledger.positions() == [] and notifier.messages == []
+    assert "屏蔽品类" in _detail(ledger) and hit in _detail(ledger)
+
+
+@pytest.mark.parametrize("tags", [TAGS_ALCARAZ, TAGS_CHIEFS, TAGS_UCL])
+def test_buy_allowed_for_futures_tags(rig, tags):
+    """赛事期货带 Sports 但不带 Games/Esports——绝不能误伤。"""
+    engine, ledger, _, clob = rig
+    engine.config.filters.blocked_tags = list(BLOCKED)
+    clob.market = _market_with_tags(tags)
+    submit_sync(engine, make_trade(tx="0xg2"))
+    assert ledger.signal_counts() == {"executed": 1}
+
+
+def test_blocked_tags_match_is_case_insensitive(rig):
+    engine, ledger, _, clob = rig
+    engine.config.filters.blocked_tags = ["games"]  # 配置侧已归一小写
+    clob.market = _market_with_tags(("Sports", "GAMES"))  # 接口侧任意大小写
+    submit_sync(engine, make_trade(tx="0xg3"))
+    assert ledger.signal_counts() == {"filtered": 1}
+
+
+def test_blocked_tags_exact_match_not_substring(rig):
+    """精确匹配整个标签：屏蔽 "stream" 不该顺手拦下 "Streaming Awards" 这类标签。"""
+    engine, ledger, _, clob = rig
+    engine.config.filters.blocked_tags = ["stream", "game"]
+    clob.market = _market_with_tags(("Streaming Awards", "Games of the Year"))
+    submit_sync(engine, make_trade(tx="0xg4"))
+    assert ledger.signal_counts() == {"executed": 1}
+
+
+def test_blocked_tags_reason_is_stable_for_multiple_hits(rig):
+    engine, _, _, _ = rig
+    engine.config.filters.blocked_tags = list(BLOCKED)
+    reason = engine._blocked_tag_reason(_market_with_tags(TAGS_FORTNITE))
+    # 命中 4 条（gaming/Esports/twitch/stream），按字母序顿号连接，输出稳定
+    assert reason == "市场标签命中屏蔽品类「esports、gaming、stream、twitch」，不跟"
+    # 打乱标签顺序不改变文案
+    assert reason == engine._blocked_tag_reason(_market_with_tags(reversed(TAGS_FORTNITE)))
+
+
+def test_blocked_tags_allow_market_without_tags(rig):
+    """标签缺失不该拦正常市场（短周期还有期限闸兜底）。"""
+    engine, ledger, _, clob = rig
+    engine.config.filters.blocked_tags = list(BLOCKED)
+    clob.market = _market_with_tags(())
+    submit_sync(engine, make_trade(tx="0xg5"))
+    assert ledger.signal_counts() == {"executed": 1}
+
+
+def test_blocked_tags_gate_off_by_default(rig):
+    engine, ledger, _, clob = rig
+    assert engine.config.filters.blocked_tags == []  # 默认关闭
+    clob.market = _market_with_tags(TAGS_FORTNITE)
+    submit_sync(engine, make_trade(tx="0xg6"))
+    assert ledger.signal_counts() == {"executed": 1}
+
+
+def test_sell_not_blocked_by_tag_gate(rig):
+    """离场优先：与期限闸同理，SELL 不受品类闸约束（否则只能抱着归零）。"""
+    engine, ledger, notifier, clob = rig
+    clob.market = _market_with_tags(())  # 先在无标签市场建仓
+    seed_buy(engine, ledger)
+    engine._mirror.replace(ADDR, {"tok1": 1000})
+    engine.config.filters.blocked_tags = list(BLOCKED)
+    clob.market = _market_with_tags(TAGS_LIBEREC)  # 补齐标签：BUY 会被拦，SELL 不该受影响
+    submit_sync(engine, make_trade(tx="0xg7", side="SELL", size=500))
+    assert ledger.positions()[0].size < 48.07  # 已跟随减仓
+    assert any("跟随卖出" in m for m in notifier.messages)
+
+
+def test_blocked_tags_filter_whole_group(rig):
+    """组内同市场，一荣俱荣：并单的两笔信号一起记 filtered。"""
+    engine, ledger, notifier, clob = rig
+    engine.config.filters.blocked_tags = list(BLOCKED)
+    clob.market = _market_with_tags(TAGS_ARSENAL)
+    submit_batch_sync(engine, [make_trade(tx="0xg8a"), make_trade(tx="0xg8b")])
+    assert ledger.signal_counts() == {"filtered": 2}
+    assert ledger.positions() == [] and notifier.messages == []
+    assert "屏蔽品类「games」" in _detail(ledger)
+
+
 def test_holding_sell_bypasses_title_filter_end_to_end():
     config = make_config(filters={
         "min_target_notional_usdc": 20, "max_signal_age_s": 60,

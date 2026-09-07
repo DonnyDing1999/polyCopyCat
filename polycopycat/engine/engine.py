@@ -443,6 +443,10 @@ class CopyEngine:
             if horizon:  # 短周期市场对 BUY 关闸（组内同市场，一荣俱荣）
                 self._mark_group(group, "filtered", horizon)
                 return None
+            blocked = self._blocked_tag_reason(market)
+            if blocked:  # 屏蔽品类对 BUY 关闸（同上，整组一起拦）
+                self._mark_group(group, "filtered", blocked)
+                return None
 
         narrowed = self._enforce_market_age(group, market)
         if narrowed is None:
@@ -498,6 +502,26 @@ class CopyEngine:
         if days_left < min_days:
             return f"距结算 {days_left:.1f} 天 < 下限 {min_days:.1f} 天，短周期市场不开新仓"
         return ""
+
+    def _blocked_tag_reason(self, market: MarketInfo) -> str:
+        """BUY 品类闸：市场标签命中屏蔽品类则返回拦截理由，否则空串（放行）。
+
+        只作用于开新仓（调用方已判定 side==BUY）。期限闸只看 end_ts，挡不住
+        「元数据挂远期结束日期、实际当天结算」的比赛日/直播盘（实测钻过去四次），
+        而 Polymarket 自己的标签把这类盘标得很干净：单场比赛带 Games、直播娱乐带
+        Esports/twitch/stream/gaming，赛事期货（Super Bowl / US Open / UCL）两者都不带。
+        按整个标签精确比对（小写），不做子串匹配——子串会带来不可预期的误伤。
+        市场没有标签时放行：标签缺失不该拦正常市场，短周期还有期限闸兜底。
+        SELL（离场）与期限闸同理不受此闸约束。
+        """
+        blocked = set(self.config.filters.blocked_tags)
+        if not blocked:  # 空数组 → 闸关闭
+            return ""
+        tags = {str(t).lower() for t in getattr(market, "tags", ()) or ()}
+        hit = sorted(tags & blocked)  # 排序保证多标签命中时文案稳定
+        if not hit:
+            return ""
+        return f"市场标签命中屏蔽品类「{'、'.join(hit)}」，不跟"
 
     def _enforce_market_age(self, group: MergedGroup, market: MarketInfo) -> MergedGroup | None:
         """按该市场的精确时效上限复核信号组（逐笔粗筛只按放宽上限放行）。

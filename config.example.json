@@ -24,7 +24,9 @@
     "long_horizon_days": 7,
     "min_days_to_resolution": null,
     "follow_sells": true,
-    "skip_title_patterns": []
+    "skip_title_patterns": [],
+    "_blocked_tags": "市场标签品类闸（仅 BUY）：CLOB 返回的 tags 命中任一条即整组不跟，按整个标签精确比对、不分大小写。单场比赛盘带 Games、直播娱乐盘带 Esports/twitch/stream/gaming，赛事期货（Super Bowl / US Open / UCL）两者都不带，不会误伤长线。例：[\"games\", \"esports\", \"twitch\", \"stream\", \"gaming\"]",
+    "blocked_tags": []
   },
   "risk": {
     "max_market_exposure_usdc": 200,

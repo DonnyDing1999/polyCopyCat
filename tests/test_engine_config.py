@@ -136,6 +136,29 @@ def test_exposure_groups_reject_non_object_entries():
         EngineConfig.from_dict(minimal(risk={"exposure_groups": {"name": "伊朗"}}))
 
 
+# ---- 市场标签品类闸的配置校验 ----
+
+def test_blocked_tags_normalized():
+    config = EngineConfig.from_dict(minimal(filters={
+        "blocked_tags": ["Games", " Esports ", "TWITCH", "  ", ""],
+    }))
+    # 统一小写、去两端空白、空串丢弃
+    assert config.filters.blocked_tags == ["games", "esports", "twitch"]
+
+
+def test_blocked_tags_empty_by_default():
+    assert EngineConfig.from_dict(minimal()).filters.blocked_tags == []          # 默认关闭
+    assert EngineConfig.from_dict(
+        minimal(filters={"blocked_tags": []})
+    ).filters.blocked_tags == []
+
+
+def test_blocked_tags_rejects_bare_string():
+    # 与 skip_title_patterns / recruit_blocklist 同惯例：写成裸字符串会被逐字符拆开，必须报错
+    with pytest.raises(ConfigError, match="字符串数组"):
+        EngineConfig.from_dict(minimal(filters={"blocked_tags": "games"}))
+
+
 # ---- 零跟单率解聘的配置校验 ----
 
 def test_recruit_dismiss_defaults_and_validation():

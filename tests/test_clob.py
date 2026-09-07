@@ -74,6 +74,30 @@ def test_market_defaults_when_fields_missing():
     assert market.closed is False
 
 
+def test_market_parses_tags_keeping_case():
+    # 真实形态：Liberec 乒乓（单场比赛盘）带 Games，大小写原样保留给日志看
+    raw = dict(MARKET_RAW, tags=["Sports", "Tennis", "Games"])
+    assert MarketInfo.from_api(raw).tags == ("Sports", "Tennis", "Games")
+
+
+def test_market_tags_empty_when_missing():
+    assert MarketInfo.from_api(MARKET_RAW).tags == ()   # 接口没给
+    assert MarketInfo.from_api({}).tags == ()
+    assert MarketInfo("0xc", 0.01, 5.0, False, True, False).tags == ()  # dataclass 默认
+
+
+@pytest.mark.parametrize("raw_tags", ["Games", {"0": "Games"}, 42, None])
+def test_market_tags_degrade_when_not_a_list(raw_tags):
+    # 不是数组就整体当没有：品类闸宁可放行也不能拿脏数据当标签
+    assert MarketInfo.from_api(dict(MARKET_RAW, tags=raw_tags)).tags == ()
+
+
+def test_market_tags_skip_garbage_elements():
+    raw = dict(MARKET_RAW, tags=["Sports", None, 7, "", "   ", {"x": 1}, " Games "])
+    # 非字符串与空白串逐个丢弃，保留的去掉两端空白（比对时会转小写）
+    assert MarketInfo.from_api(raw).tags == ("Sports", "Games")
+
+
 def test_book_normalizes_order():
     client, session = make_client([FakeResponse(payload=BOOK_RAW)])
     book = client.get_book("token123")

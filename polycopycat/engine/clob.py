@@ -53,6 +53,9 @@ class MarketInfo:
     question: str = ""
     winner_token_ids: tuple[str, ...] = ()  # 已结算市场的获胜 token（未结算为空）
     end_ts: float = 0.0  # 市场结束时间（epoch 秒；0 = 接口没给，按短线保守处理）
+    # Polymarket 自己的品类标签（如 Sports / Games / Esports）；原样保留大小写，
+    # 比对方自己转小写。接口没给或数据脏就是空元组，见 filters.blocked_tags。
+    tags: tuple[str, ...] = ()
 
     @property
     def resolved(self) -> bool:
@@ -75,6 +78,13 @@ class MarketInfo:
                 ).timestamp()
             except ValueError:
                 end_ts = 0.0
+        # tags 宽容解析：不是数组就整体当没有，数组里的非字符串/空串逐个丢弃
+        raw_tags = raw.get("tags")
+        tags = (
+            tuple(t.strip() for t in raw_tags if isinstance(t, str) and t.strip())
+            if isinstance(raw_tags, list)
+            else ()
+        )
         return cls(
             condition_id=str(raw.get("condition_id") or raw.get("conditionId") or ""),
             tick_size=_as_float(raw.get("minimum_tick_size"), 0.01),
@@ -86,6 +96,7 @@ class MarketInfo:
             question=str(raw.get("question", "")),
             winner_token_ids=winners,
             end_ts=end_ts,
+            tags=tags,
         )
 
 
