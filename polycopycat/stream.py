@@ -4,8 +4,9 @@
 
     wss://ws-live-data.polymarket.com
 
-订阅 ``activity/trades`` 主题后，全站每笔成交都会实时推过来，字段与
-Data API ``/trades`` 一致，本模块在客户端按监控地址过滤。协议入口若有
+订阅 ``activity/trades`` 主题后，全站每笔成交都会实时推过来，本模块在客户端
+按监控地址过滤。字段是 Data API v1 的 camelCase（2026-12-04 实测：v1 REST 已
+下线，但这条推送仍在、字段没变）；解析同时认 v2 的 snake_case，以防日后切换。协议入口若有
 变动，可用参数或环境变量 ``POLYCOPYCAT_WS_URL`` 覆盖。
 
 警告：不要给订阅带 ``filters`` 字段做服务端过滤。2026-07 实测（camelCase/
@@ -206,7 +207,9 @@ class TradeStream:
             # 标准消息带 payload 包壳；也兼容直接推裸成交对象的形态
             payload = item.get("payload", item)
             for entry in payload if isinstance(payload, list) else [payload]:
-                if not isinstance(entry, dict) or "proxyWallet" not in entry:
+                if not isinstance(entry, dict) or not (
+                    "proxyWallet" in entry or "proxy_wallet" in entry
+                ):
                     continue
                 trade = Trade.from_api(entry)
                 # 地址过滤之前：全站成交先喂票池累积器（非目标成交不进 on_trade）

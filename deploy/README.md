@@ -62,3 +62,40 @@ journalctl -u polycopycat -f                # 看实时日志
 | 急停不下新单 | `touch ~/polyCopyCat/STOP`（删掉恢复）|
 
 VM 一直开着即可，不受你本地电脑关机影响。跑一周后 `report --by-target` 看谁值得真金白银跟。
+
+---
+
+# 部署到 Mac mini（家里那台常开的机器）
+
+不走 systemd，也不用 sudo：cron 每分钟跑一次 `deploy/macmini/watchdog.sh`，引擎没在跑就拉起，所以开机后不用有人登录也会自己起来。
+
+## 首次安装
+
+```bash
+git clone https://github.com/DonnyDing1999/polyCopyCat.git ~/polyCopyCat && cd ~/polyCopyCat
+uv venv --python 3.15 .venv && uv pip install --python .venv/bin/python -e '.[dev,os-certs]'
+.venv/bin/python -m pytest -q
+```
+
+crontab 里加两行（`crontab -e`，别整份替换，里面还有别的项目）：
+
+```
+* * * * * /bin/bash $HOME/polyCopyCat/deploy/macmini/watchdog.sh >> $HOME/polyCopyCat/logs/watchdog-cron.log 2>&1
+30 4 * * * POLYCOPYCAT_DIR=$HOME/polyCopyCat /bin/bash $HOME/polyCopyCat/deploy/backup.sh >> $HOME/polyCopyCat/logs/backup.log 2>&1
+```
+
+## 提供两样东西（和 GCE 一样，都不在仓库里）
+
+- **配置** `~/polyCopyCat/paper-week.json`（含跟单目标）。放进去之后一分钟内看门狗就会拉起引擎；没有这个文件时看门狗什么都不做。
+- **Discord webhook**（可选）写进 `~/polyCopyCat/deploy.env`：`POLYCOPYCAT_DISCORD_WEBHOOK=<地址>`，看门狗启动引擎前会读它。
+
+## 运维速查
+
+| 需求 | 命令 |
+|---|---|
+| 看状态 | `~/polyCopyCat/deploy/macmini/ctl.sh status` |
+| 看日志 | `tail -f ~/polyCopyCat/logs/engine.log`（超过 50 MB 自动留一份 `.1` 并清空） |
+| 看战绩 | `cd ~/polyCopyCat && .venv/bin/python -m polycopycat report --config paper-week.json --by-target` |
+| 改配置 / 更新代码后重启 | `~/polyCopyCat/deploy/macmini/ctl.sh restart` |
+| 停（看门狗不再拉起） | `~/polyCopyCat/deploy/macmini/ctl.sh stop`，恢复用 `ctl.sh start` |
+| 急停不下新单 | `touch ~/polyCopyCat/STOP`（删掉恢复） |

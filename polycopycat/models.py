@@ -22,11 +22,25 @@ def _as_int(value: Any, default: int = 0) -> int:
         return default
 
 
+def _pick(raw: dict[str, Any], *keys: str, default: Any = "") -> Any:
+    """按顺序取第一个存在且非 None 的键。
+
+    Data API v2 用 snake_case（且 asset→token_id、size→current_size 等改了名），
+    实时推送（ws-live-data）仍是 v1 的 camelCase，两种形态都要认。
+    """
+    for key in keys:
+        value = raw.get(key)
+        if value is not None:
+            return value
+    return default
+
+
 @dataclass(frozen=True)
 class Trade:
     """目标地址在 Polymarket 上的一笔成交。
 
-    字段对应 Data API ``GET /trades`` 的返回（camelCase 转 snake_case）。
+    字段对应 Data API v2 ``GET /v2/trades`` 的返回（snake_case），同时兼容实时
+    推送沿用的 v1 camelCase 形态。
     解析对缺失/异型字段宽容处理，上游加减字段不至于让监控进程崩掉。
     """
 
@@ -49,19 +63,21 @@ class Trade:
     @classmethod
     def from_api(cls, raw: dict[str, Any]) -> "Trade":
         return cls(
-            proxy_wallet=str(raw.get("proxyWallet", "")).lower(),
+            proxy_wallet=str(_pick(raw, "proxy_wallet", "proxyWallet")).lower(),
             side=str(raw.get("side", "")).upper(),
-            asset=str(raw.get("asset", "")),
-            condition_id=str(raw.get("conditionId", "")),
+            asset=str(_pick(raw, "token_id", "asset")),
+            condition_id=str(_pick(raw, "condition_id", "conditionId")),
             size=_as_float(raw.get("size")),
             price=_as_float(raw.get("price")),
             timestamp=_as_int(raw.get("timestamp")),
-            title=str(raw.get("title", "")),
-            slug=str(raw.get("slug", "")),
-            event_slug=str(raw.get("eventSlug", "")),
-            outcome=str(raw.get("outcome", "")),
-            outcome_index=_as_int(raw.get("outcomeIndex"), default=-1),
-            transaction_hash=str(raw.get("transactionHash", "")),
+            title=str(raw.get("title") or ""),
+            slug=str(raw.get("slug") or ""),
+            event_slug=str(_pick(raw, "event_slug", "eventSlug")),
+            outcome=str(raw.get("outcome") or ""),
+            outcome_index=_as_int(
+                _pick(raw, "outcome_index", "outcomeIndex", default=None), default=-1
+            ),
+            transaction_hash=str(_pick(raw, "transaction_hash", "transactionHash")),
             trader_name=str(raw.get("name") or raw.get("pseudonym") or ""),
         )
 
@@ -101,7 +117,11 @@ class Trade:
 
 @dataclass(frozen=True)
 class Position:
-    """某地址在一个 outcome token 上的持仓（Data API ``GET /positions``）。"""
+    """某地址在一个 outcome token 上的持仓（Data API v2 ``GET /v2/positions``）。
+
+    v2 改名：asset→token_id、size→current_size、curPrice→current_price，其余转
+    snake_case；解析同时兼容 v1 的 camelCase。
+    """
 
     proxy_wallet: str
     asset: str           # outcome token id
@@ -118,15 +138,15 @@ class Position:
     @classmethod
     def from_api(cls, raw: dict[str, Any]) -> "Position":
         return cls(
-            proxy_wallet=str(raw.get("proxyWallet", "")).lower(),
-            asset=str(raw.get("asset", "")),
-            condition_id=str(raw.get("conditionId", "")),
-            size=_as_float(raw.get("size")),
-            avg_price=_as_float(raw.get("avgPrice")),
-            cur_price=_as_float(raw.get("curPrice")),
-            realized_pnl=_as_float(raw.get("realizedPnl")),
+            proxy_wallet=str(_pick(raw, "proxy_wallet", "proxyWallet")).lower(),
+            asset=str(_pick(raw, "token_id", "asset")),
+            condition_id=str(_pick(raw, "condition_id", "conditionId")),
+            size=_as_float(_pick(raw, "current_size", "size", default=None)),
+            avg_price=_as_float(_pick(raw, "avg_price", "avgPrice", default=None)),
+            cur_price=_as_float(_pick(raw, "current_price", "curPrice", default=None)),
+            realized_pnl=_as_float(_pick(raw, "realized_pnl", "realizedPnl", default=None)),
             redeemable=bool(raw.get("redeemable", False)),
-            title=str(raw.get("title", "")),
-            outcome=str(raw.get("outcome", "")),
-            event_slug=str(raw.get("eventSlug", "")),
+            title=str(raw.get("title") or ""),
+            outcome=str(raw.get("outcome") or ""),
+            event_slug=str(_pick(raw, "event_slug", "eventSlug")),
         )

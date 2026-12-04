@@ -20,7 +20,13 @@ logger = logging.getLogger(__name__)
 # 2026-07-25 实测：老入口 lb-api.polymarket.com/leaderboard 已 404（官网排行榜页
 # 改为服务端渲染），公开数据搬到了 data-api 的 /v1/leaderboard，参数名不变
 # （window 7d/30d、rankType pnl/vol），limit 硬上限 50（超出返回 400）。
-DEFAULT_LB_URL = "https://data-api.polymarket.com/v1"
+# 2026-11-02 Data API v1 下线（410），榜单搬到 /v2/leaderboard：参数改名为
+# time_period（day/week/month/all）与 sort_by（PNL/VOLUME），返回包了一层
+# {data, pagination}，地址字段叫 user_id。老参数名不报错但被静默忽略（实测带
+# window=30d 拿到的是日榜），所以这里必须显式换成新名字。
+DEFAULT_LB_URL = "https://data-api.polymarket.com/v2"
+_LB_PERIODS = {"1d": "day", "7d": "week", "30d": "month"}
+_LB_BOARDS = {"pnl": "PNL", "vol": "VOLUME", "volume": "VOLUME"}
 ENV_LB_URL = "POLYCOPYCAT_LB_URL"
 
 
@@ -52,18 +58,27 @@ def candidates_from_leaderboard(
     try:
         data = get_json(
             session, f"{base}/leaderboard",
-            params={"window": window, "rankType": rank_type, "limit": limit},
+            params={
+                "time_period": _LB_PERIODS.get(window.lower(), window.lower()),
+                "sort_by": _LB_BOARDS.get(rank_type.lower(), rank_type.upper()),
+                "limit": limit,
+            },
             timeout=timeout,
         )
     except HttpError as exc:
         raise ScoutError(f"拉取排行榜失败: {exc}") from exc
+    if isinstance(data, dict) and isinstance(data.get("data"), list):
+        data = data["data"]
     if not isinstance(data, list):
         raise ScoutError(f"排行榜返回了意外结构: {data!r:.200}")
     out: list[str] = []
     for item in data:
         if not isinstance(item, dict):
             continue
-        raw = item.get("proxyWallet") or item.get("wallet") or item.get("address") or ""
+        raw = (
+            item.get("user_id") or item.get("proxyWallet") or item.get("proxy_wallet")
+            or item.get("wallet") or item.get("address") or ""
+        )
         try:
             out.append(normalize_address(str(raw)))
         except ValueError:

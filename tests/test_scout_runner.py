@@ -54,7 +54,9 @@ def test_leaderboard_parses_and_skips_garbage():
     assert out == [A1, A2]
     url, params = session.requests[0]
     assert url == "https://lb.test/leaderboard"
-    assert params["window"] == "7d" and params["rankType"] == "pnl"
+    # v2 参数名：老的 window/rankType 会被服务端静默忽略
+    assert params["time_period"] == "week" and params["sort_by"] == "PNL"
+    assert "window" not in params and "rankType" not in params
 
 
 def test_leaderboard_error_raises_scout_error():
