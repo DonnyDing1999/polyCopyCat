@@ -46,3 +46,6 @@ paper-week.json
 # 部署环境文件（含 Discord webhook 等机密）
 deploy.env
 deploy/deploy.env
+
+# 配置备份（同样含跟单目标）
+*.json.bak-*
