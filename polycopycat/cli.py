@@ -291,6 +291,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         on_trade=engine.submit,
         poll_interval=interval,
         backfill=config.watch.backfill,
+        # 实时流成交缺 conditionId 时先按 token 反查；失败则不记已见、交给轮询那份
+        resolve=engine.resolve_trade,
     )
     stream = None
     if config.watch.stream:

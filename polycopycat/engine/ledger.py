@@ -1,13 +1,16 @@
 """sqlite 账本：信号、订单、持仓与已实现盈亏。
 
 - 信号表的 trade_key 唯一约束天然提供重启幂等：进程重启后同一笔
-  目标成交不会被处理第二次。
+  目标成交不会被处理第二次。trade_key 含时间戳与全精度价格，跨通道（实时流 /
+  v2 轮询）的同一笔会差 1 秒或差精度，所以另有 fill_key（交易哈希+资产+方向+
+  数量）+ 价格容差兜底，老账本启动时按已存列回填 fill_key。
 - 持仓与盈亏在纸面模式下由本账本权威记录；实盘模式下成交以对账为准。
 - 引擎线程、对账线程会并发读写，所有写操作走同一把锁。
 """
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
 import re
@@ -17,6 +20,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..models import fill_key_of, prices_match
 from .signals import PAUSED_SIGNAL_DETAIL, OrderIntent, Signal
 
 logger = logging.getLogger(__name__)
@@ -203,6 +207,34 @@ class Ledger:
             columns = {r["name"] for r in self._conn.execute("PRAGMA table_info(signals)")}
             if "source" not in columns:
                 self._conn.execute("ALTER TABLE signals ADD COLUMN source TEXT DEFAULT ''")
+            if "fill_key" not in columns:
+                self._conn.execute("ALTER TABLE signals ADD COLUMN fill_key TEXT")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_signals_fill_key ON signals(fill_key)"
+            )
+            self._backfill_fill_keys_locked()
+
+    def _backfill_fill_keys_locked(self) -> None:
+        """老信号行补 fill_key（从 trade_key 里取交易哈希）；解析不了的记空串，只迁一次。"""
+        rows = self._conn.execute(
+            "SELECT id, trade_key, token_id, side, ref_size FROM signals WHERE fill_key IS NULL"
+        ).fetchall()
+        if not rows:
+            return
+        updates = []
+        for row in rows:
+            try:
+                tx = ast.literal_eval(row["trade_key"])[0]
+            except (ValueError, SyntaxError, TypeError, IndexError):
+                tx = ""
+            tx = tx if isinstance(tx, str) else ""
+            updates.append(
+                (fill_key_of(tx, row["token_id"], row["side"], row["ref_size"]), row["id"])
+            )
+        self._conn.execute("BEGIN")
+        self._conn.executemany("UPDATE signals SET fill_key = ? WHERE id = ?", updates)
+        self._conn.execute("COMMIT")
+        logger.info("账本迁移：%d 条老信号补齐 fill_key", len(updates))
 
     def close(self) -> None:
         with self._lock:
@@ -211,20 +243,33 @@ class Ledger:
     # ---- 信号 ----
 
     def record_signal(self, signal: Signal) -> tuple[int | None, bool]:
-        """落一条信号，返回 (id, 是否新信号)；重复 trade_key 返回 (已有id, False)。"""
+        """落一条信号，返回 (id, 是否新信号)。
+
+        重复判定：trade_key 完全相同，或 fill_key 相同且价格在容差内（同一笔
+        成交从另一通道再到一次），都返回 (已有id, False)。
+        """
         trade = signal.trade
+        fill_key = trade.fill_key
         with self._lock:
+            if fill_key:
+                for row in self._conn.execute(
+                    "SELECT id, ref_price FROM signals WHERE fill_key = ? ORDER BY id",
+                    (fill_key,),
+                ):
+                    if prices_match(row["ref_price"], trade.price):
+                        return row["id"], False
             cur = self._conn.execute(
                 """INSERT OR IGNORE INTO signals
                    (trade_key, created_ts, trade_ts, target, condition_id, token_id,
-                    title, outcome, side, ref_price, ref_size, ref_notional, status, source)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    title, outcome, side, ref_price, ref_size, ref_notional, status, source,
+                    fill_key)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     repr(trade.key), signal.received_at, trade.timestamp,
                     signal.target.address, trade.condition_id, trade.asset,
                     trade.title, trade.outcome, trade.side,
                     trade.price, trade.size, trade.notional, "received",
-                    getattr(trade, "source", ""),
+                    getattr(trade, "source", ""), fill_key,
                 ),
             )
             if cur.rowcount == 0:

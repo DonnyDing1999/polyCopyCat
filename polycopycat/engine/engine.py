@@ -291,6 +291,29 @@ class CopyEngine:
             return
         self._queue.put(Signal(trade=trade, target=target, received_at=time.time()))
 
+    def resolve_trade(self, trade: Trade) -> Trade | None:
+        """补全缺 conditionId 的成交（实时流偶发）：按 token 反查市场，填 condition_id/title/outcome。
+
+        元数据齐全原样返回；反查失败返回 None。也作为 watcher 的 ``resolve`` 钩子，
+        在实时流成交记入已见之前调用（失败时交给轮询那份）。
+        """
+        if trade.condition_id:
+            return trade
+        try:
+            market = self._clob.get_market_by_token(trade.asset)
+        except ClobError as exc:
+            logger.warning("按 token 反查市场失败 %s: %s", trade.asset, exc)
+            return None
+        if not market.condition_id:
+            return None
+        return dataclasses.replace(
+            trade,
+            condition_id=market.condition_id,
+            title=trade.title or market.question,
+            outcome=trade.outcome or market.outcome_for(trade.asset),
+            slug=trade.slug or market.slug,
+        )
+
     def start(self) -> None:
         if self._thread is not None:
             raise RuntimeError("引擎已经启动过")
@@ -407,6 +430,11 @@ class CopyEngine:
         """逐笔落库、更新镜像、过基础过滤；返回待并单的信号。"""
         out: list[PendingSignal] = []
         for signal in batch:
+            if not signal.trade.condition_id:
+                # 兜底：没经过 watcher 反查的缺元数据成交，落库前再补一次（标题过滤要用）
+                resolved = self.resolve_trade(signal.trade)
+                if resolved is not None:
+                    signal = dataclasses.replace(signal, trade=resolved)
             trade = signal.trade
             signal_id, fresh = self._ledger.record_signal(signal)
             if not fresh or signal_id is None:
@@ -431,6 +459,11 @@ class CopyEngine:
     def _plan_group(self, group: MergedGroup) -> _Planned | None:
         """市场元数据 + 按市场期限复核时效 + 金额过滤 + 仓位计算。"""
         label = self._label(group)
+        if not group.trade.condition_id:
+            # 绝不拿空 id 查 /markets/（返回列表包壳，会被误判成缺结束时间）
+            self._mark_group(group, "error", "成交缺少 conditionId，且按 token 反查市场失败")
+            logger.warning("成交缺少 conditionId 且反查失败，放弃该信号组: %s", label)
+            return None
         try:
             market = self._clob.get_market(group.trade.condition_id)
         except ClobError as exc:
@@ -489,7 +522,9 @@ class CopyEngine:
     def _resolution_horizon_reason(self, market: MarketInfo) -> str:
         """BUY 期限闸：距结算不足下限天数则返回拦截理由，否则空串（放行）。
 
-        只作用于开新仓（调用方已判定 side==BUY）。end_ts 缺失按短周期保守处理，
+        只作用于开新仓（调用方已判定 side==BUY）。end_ts 缺失时：市场有标签且
+        没有一个命中 filters.blocked_tags 的放行（实测是赛季级体育盘，如 Sports/
+        CFB/NCAAF，不带 Games）；没有标签或命中屏蔽品类的仍按短周期保守处理，
         文案与正常不过闸区分开。
         """
         min_days = self.config.filters.min_days_to_resolution
@@ -497,6 +532,9 @@ class CopyEngine:
             return ""
         end_ts = getattr(market, "end_ts", 0.0) or 0.0
         if not end_ts:
+            tags = {str(t).lower() for t in getattr(market, "tags", ()) or ()}
+            if tags and not tags & set(self.config.filters.blocked_tags):
+                return ""
             return "市场缺少结束时间元数据，按短周期保守不开新仓"
         days_left = (end_ts - time.time()) / 86400
         if days_left < min_days:

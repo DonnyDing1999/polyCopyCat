@@ -35,6 +35,21 @@ def _pick(raw: dict[str, Any], *keys: str, default: Any = "") -> Any:
     return default
 
 
+# 跨通道同笔成交的价格容差：实测两路价格只差精度（~1e-10），真不同价位的成交差 ≥ 1e-4
+FILL_PRICE_TOL = 1e-6
+
+
+def fill_key_of(transaction_hash: str, asset: str, side: str, size: float) -> str:
+    """成交身份键（见 ``Trade.fill_key``）；账本迁移老数据时也用它，格式须保持一致。"""
+    if not transaction_hash:
+        return ""
+    return f"{transaction_hash}|{asset}|{str(side).upper()}|{float(size):.6f}"
+
+
+def prices_match(a: float, b: float) -> bool:
+    return abs(float(a) - float(b)) <= FILL_PRICE_TOL
+
+
 @dataclass(frozen=True)
 class Trade:
     """目标地址在 Polymarket 上的一笔成交。
@@ -100,6 +115,26 @@ class Trade:
             f"{self.size:.10g}",
             f"{self.price:.10g}",
             self.timestamp,
+        )
+
+    @property
+    def fill_key(self) -> str:
+        """成交身份键（跨通道去重用）：交易哈希 + 资产 + 方向 + 数量。
+
+        同一笔成交经实时流与 Data API v2 轮询各到一次时，时间戳常差 1 秒、
+        价格精度也不同（v2 截到 10 位有效数字），精确键 ``key`` 认不出来。
+        交易哈希锁定了区块，时间戳不再携带信息，故不纳入；价格另按
+        ``same_fill`` 的容差比对，以免把同笔交易里同量不同价的成交并掉。
+        没有交易哈希时返回空串（退回精确键）。
+        """
+        return fill_key_of(self.transaction_hash, self.asset, self.side, self.size)
+
+    def same_fill(self, other: "Trade") -> bool:
+        """两条记录是否同一笔成交（精确键相同，或成交身份键相同且价格在容差内）。"""
+        if self.key == other.key:
+            return True
+        return bool(self.fill_key) and self.fill_key == other.fill_key and prices_match(
+            self.price, other.price
         )
 
     @property

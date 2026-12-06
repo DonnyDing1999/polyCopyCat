@@ -1,6 +1,7 @@
 """Polymarket CLOB 只读客户端：市场元数据与订单簿（公开接口，无需鉴权）。
 
     GET https://clob.polymarket.com/markets/{condition_id}
+    GET https://clob.polymarket.com/markets-by-token/{token_id}  （token → condition_id）
     GET https://clob.polymarket.com/book?token_id=...
 
 下单前必须过一遍市场元数据（tick、最小量、negRisk、是否接单），
@@ -56,6 +57,13 @@ class MarketInfo:
     # Polymarket 自己的品类标签（如 Sports / Games / Esports）；原样保留大小写，
     # 比对方自己转小写。接口没给或数据脏就是空元组，见 filters.blocked_tags。
     tags: tuple[str, ...] = ()
+    outcomes: tuple[tuple[str, str], ...] = ()  # (token_id, outcome)，如 ("123", "Yes")
+
+    def outcome_for(self, token_id: str) -> str:
+        for tid, outcome in self.outcomes:
+            if tid == token_id:
+                return outcome
+        return ""
 
     @property
     def resolved(self) -> bool:
@@ -85,6 +93,11 @@ class MarketInfo:
             if isinstance(raw_tags, list)
             else ()
         )
+        outcomes = tuple(
+            (str(t["token_id"]), str(t.get("outcome") or ""))
+            for t in raw.get("tokens") or []
+            if isinstance(t, dict) and t.get("token_id")
+        )
         return cls(
             condition_id=str(raw.get("condition_id") or raw.get("conditionId") or ""),
             tick_size=_as_float(raw.get("minimum_tick_size"), 0.01),
@@ -97,6 +110,7 @@ class MarketInfo:
             winner_token_ids=winners,
             end_ts=end_ts,
             tags=tags,
+            outcomes=outcomes,
         )
 
 
@@ -158,6 +172,7 @@ class ClobReadClient:
         self.max_retries = max_retries
         self.backoff = backoff
         self._market_cache: dict[str, tuple[float, MarketInfo]] = {}
+        self._token_cid: dict[str, str] = {}  # token → condition_id 不会变，永久缓存
 
     def ping(self) -> tuple[bool, str]:
         """启动自检：探测 CLOB 是否可达，区分「正常可达」与「被拦截」。
@@ -182,7 +197,12 @@ class ClobReadClient:
         return True, f"可达（HTTP {r.status_code}）"
 
     def get_market(self, condition_id: str, *, fresh: bool = False) -> MarketInfo:
-        """fresh=True 跳过缓存直查（结算检查用：缓存里的市场可能刚刚关闭）。"""
+        """fresh=True 跳过缓存直查（结算检查用：缓存里的市场可能刚刚关闭）。
+
+        空 condition_id 直接报错：``/markets/`` 会返回分页列表包壳，而不是某个市场。
+        """
+        if not condition_id:
+            raise ClobError("condition_id 为空，无法查询市场元数据")
         cached = self._market_cache.get(condition_id)
         if not fresh and cached and time.monotonic() - cached[0] < _MARKET_CACHE_TTL:
             return cached[1]
@@ -192,6 +212,19 @@ class ClobReadClient:
         market = MarketInfo.from_api(data)
         self._market_cache[condition_id] = (time.monotonic(), market)
         return market
+
+    def get_market_by_token(self, token_id: str) -> MarketInfo:
+        """按 outcome token 反查所属市场（实时流成交有时缺 conditionId）。"""
+        if not token_id:
+            raise ClobError("token_id 为空，无法反查市场")
+        condition_id = self._token_cid.get(token_id)
+        if not condition_id:
+            data = self._get(f"/markets-by-token/{token_id}")
+            condition_id = str(data.get("condition_id") or "") if isinstance(data, dict) else ""
+            if not condition_id:
+                raise ClobError(f"按 token 反查市场没拿到 condition_id: {data!r:.200}")
+            self._token_cid[token_id] = condition_id
+        return self.get_market(condition_id)
 
     def get_book(self, token_id: str) -> OrderBook:
         data = self._get("/book", params={"token_id": token_id})

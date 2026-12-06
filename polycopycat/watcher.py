@@ -10,15 +10,54 @@ from dataclasses import replace
 from typing import Callable, Iterable
 
 from .data_api import DataApiClient, DataApiError, normalize_address
-from .models import Trade
+from .models import Trade, prices_match
 
 logger = logging.getLogger(__name__)
 
 OnTrade = Callable[[Trade], None]
+# 补全实时流缺失的市场元数据（conditionId/title）；返回 None 表示反查失败
+Resolve = Callable[[Trade], "Trade | None"]
 
 # 每个地址在内存里保留多少条已见成交键用于去重
 _SEEN_CAP = 5000
 _DEFAULT_PAGE = 100
+
+
+class _SeenTrades:
+    """单个地址的已见成交集合（容量上限内按先进先出淘汰）。
+
+    除精确键外再按成交身份键（``Trade.fill_key``）+ 价格容差识别同一笔成交：
+    实时流与 v2 轮询对同一笔给出的时间戳差 1 秒、价格精度不同。
+    """
+
+    def __init__(self, cap: int = _SEEN_CAP) -> None:
+        self._cap = cap
+        self._keys: set[tuple] = set()
+        self._fills: dict[str, list[float]] = {}
+        self._order: deque[tuple[tuple, str, float]] = deque()
+
+    def __contains__(self, trade: Trade) -> bool:
+        if trade.key in self._keys:
+            return True
+        fill_key = trade.fill_key
+        return bool(fill_key) and any(
+            prices_match(p, trade.price) for p in self._fills.get(fill_key, ())
+        )
+
+    def add(self, trade: Trade) -> None:
+        fill_key = trade.fill_key
+        self._keys.add(trade.key)
+        if fill_key:
+            self._fills.setdefault(fill_key, []).append(trade.price)
+        self._order.append((trade.key, fill_key, trade.price))
+        while len(self._order) > self._cap:
+            key, old_fill, price = self._order.popleft()
+            self._keys.discard(key)
+            prices = self._fills.get(old_fill)
+            if prices:
+                prices.remove(price)
+                if not prices:
+                    del self._fills[old_fill]
 
 
 class TradeWatcher:
@@ -38,6 +77,7 @@ class TradeWatcher:
         poll_interval: float = 10.0,
         backfill: int = 0,
         page_size: int = _DEFAULT_PAGE,
+        resolve: Resolve | None = None,
     ) -> None:
         unique: dict[str, None] = {}
         for address in addresses:
@@ -50,8 +90,8 @@ class TradeWatcher:
         self.poll_interval = float(poll_interval)
         self.backfill = max(0, int(backfill))
         self.page_size = page_size
-        self._seen: dict[str, set[tuple]] = {a: set() for a in self._addresses}
-        self._seen_order: dict[str, deque[tuple]] = {a: deque() for a in self._addresses}
+        self._resolve = resolve
+        self._seen: dict[str, _SeenTrades] = {a: _SeenTrades() for a in self._addresses}
         self._baselined: set[str] = set()
         # 实时推送线程（TradeStream）会并发调 ingest()，去重集合需要加锁
         self._lock = threading.Lock()
@@ -71,8 +111,7 @@ class TradeWatcher:
         with self._lock:
             if address in self._seen:
                 return False
-            self._seen[address] = set()
-            self._seen_order[address] = deque()
+            self._seen[address] = _SeenTrades()
             self._addresses.append(address)
         logger.info("动态加入监控地址: %s（下一轮先建基线）", address)
         self.request_poll()  # 立即轮询建基线，尽快开始跟
@@ -122,19 +161,31 @@ class TradeWatcher:
 
         新成交会同步触发 ``on_trade`` 回调并计入去重集合，之后轮询再看到
         同一笔不会重复上报；不在监控名单里的地址直接忽略。可跨线程调用。
+
+        实时流的成交有时缺 conditionId/title：配了 ``resolve`` 时先按 token 反查
+        补全；反查失败就不记入已见、不上报，并催一次轮询——让轮询那份（带完整
+        元数据）照常上报，而不是被去重吞掉。
         """
         address = trade.proxy_wallet
         if address not in self._seen:
             return False
         with self._lock:
-            seen = self._seen[address]
-            if trade.key in seen:
+            if trade in self._seen[address]:
                 return False
-            seen.add(trade.key)
-            order = self._seen_order[address]
-            order.append(trade.key)
-            while len(order) > _SEEN_CAP:
-                seen.discard(order.popleft())
+        if not trade.condition_id and self._resolve is not None:
+            resolved = self._resolve(trade)
+            if resolved is None:
+                logger.warning(
+                    "实时成交缺 conditionId 且按 token 反查失败，交给轮询补: %s", trade.key
+                )
+                self.request_poll()
+                return False
+            trade = resolved
+        with self._lock:
+            seen = self._seen[address]
+            if trade in seen:  # 反查期间轮询可能已经上报了同一笔
+                return False
+            seen.add(trade)
         if self._on_trade:
             # 打上通道标（去重键不含 source，轮询稍后看到同笔不会重复上报）
             self._on_trade(replace(trade, source="stream"))
@@ -145,16 +196,12 @@ class TradeWatcher:
         first_poll = address not in self._baselined
         with self._lock:
             seen = self._seen[address]
-            order = self._seen_order[address]
             fresh: list[Trade] = []
             for trade in trades:
-                if trade.key in seen:
+                if trade in seen:
                     continue
-                seen.add(trade.key)
-                order.append(trade.key)
+                seen.add(trade)
                 fresh.append(trade)
-            while len(order) > _SEEN_CAP:
-                seen.discard(order.popleft())
 
         if first_poll:
             self._baselined.add(address)
