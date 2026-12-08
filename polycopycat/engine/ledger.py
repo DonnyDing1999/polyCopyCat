@@ -94,7 +94,8 @@ CREATE TABLE IF NOT EXISTS positions (
     size REAL NOT NULL,
     avg_cost REAL NOT NULL,
     realized_pnl REAL NOT NULL DEFAULT 0,
-    updated_ts REAL NOT NULL
+    updated_ts REAL NOT NULL,
+    end_ts REAL NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS discover_universe (
     wallet TEXT PRIMARY KEY,
@@ -212,6 +213,12 @@ class Ledger:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_signals_fill_key ON signals(fill_key)"
             )
+            # 老账本迁移：positions 补 end_ts 列（市场结束时间，0=未知；长线敞口闸用）
+            pos_columns = {r["name"] for r in self._conn.execute("PRAGMA table_info(positions)")}
+            if "end_ts" not in pos_columns:
+                self._conn.execute(
+                    "ALTER TABLE positions ADD COLUMN end_ts REAL NOT NULL DEFAULT 0"
+                )
             self._backfill_fill_keys_locked()
 
     def _backfill_fill_keys_locked(self) -> None:
@@ -348,18 +355,23 @@ class Ledger:
             size = max(0.0, size - filled)
             if size <= 1e-9:
                 size = 0.0
+        # 市场结束时间：intent 带了（>0）就更新，否则保留已有值
+        end_ts = intent.end_ts if intent.end_ts and intent.end_ts > 0 else 0.0
         self._conn.execute(
             """INSERT INTO positions
-               (token_id, condition_id, title, outcome, size, avg_cost, realized_pnl, updated_ts)
-               VALUES (?,?,?,?,?,?,?,?)
+               (token_id, condition_id, title, outcome, size, avg_cost, realized_pnl,
+                updated_ts, end_ts)
+               VALUES (?,?,?,?,?,?,?,?,?)
                ON CONFLICT(token_id) DO UPDATE SET
                  size = excluded.size, avg_cost = excluded.avg_cost,
                  realized_pnl = excluded.realized_pnl, updated_ts = excluded.updated_ts,
-                 title = excluded.title, outcome = excluded.outcome""",
+                 title = excluded.title, outcome = excluded.outcome,
+                 end_ts = CASE WHEN excluded.end_ts > 0 THEN excluded.end_ts
+                               ELSE positions.end_ts END""",
             (
                 intent.token_id, intent.condition_id, intent.title, intent.outcome,
                 round(size, 9), round(avg_cost, 9), round(realized_total + realized, 9),
-                time.time(),
+                time.time(), end_ts,
             ),
         )
         return realized
@@ -420,6 +432,17 @@ class Ledger:
                 updated += cur.rowcount
         return updated
 
+    def backfill_position_end_ts(self, token_id: str, end_ts: float) -> bool:
+        """回填持仓的市场结束时间：只在当前值为 0（未知）且新值 > 0 时写。返回是否写入。"""
+        if not end_ts or end_ts <= 0:
+            return False
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE positions SET end_ts = ? WHERE token_id = ? AND end_ts = 0",
+                (end_ts, token_id),
+            )
+        return cur.rowcount > 0
+
     def sync_positions(self, positions) -> None:
         """实盘对账：用 Data API 持仓快照整体覆盖持仓表。
 
@@ -429,17 +452,25 @@ class Ledger:
         with self._lock:
             self._conn.execute("BEGIN")
             try:
+                # 快照不含市场结束时间：整表覆盖前先记下已知的 end_ts，覆盖后按 token 带回
+                known_end = {
+                    r["token_id"]: r["end_ts"]
+                    for r in self._conn.execute(
+                        "SELECT token_id, end_ts FROM positions WHERE end_ts > 0"
+                    )
+                }
                 self._conn.execute("DELETE FROM positions")
                 now = time.time()
                 self._conn.executemany(
                     """INSERT INTO positions
                        (token_id, condition_id, title, outcome, size, avg_cost,
-                        realized_pnl, updated_ts)
-                       VALUES (?,?,?,?,?,?,?,?)""",
+                        realized_pnl, updated_ts, end_ts)
+                       VALUES (?,?,?,?,?,?,?,?,?)""",
                     [
                         (
                             p.asset, p.condition_id, p.title, p.outcome,
                             p.size, p.avg_price, p.realized_pnl, now,
+                            known_end.get(p.asset, 0.0),
                         )
                         for p in positions
                         if p.size > 0
@@ -519,6 +550,18 @@ class Ledger:
     def total_cost(self) -> float:
         row = self._conn.execute(
             "SELECT COALESCE(SUM(size * avg_cost), 0) AS c FROM positions"
+        ).fetchone()
+        return row["c"]
+
+    def long_horizon_cost(self, min_end_ts: float) -> float:
+        """长线持仓成本合计：市场结束时间 ≥ min_end_ts 的持仓。
+
+        end_ts=0（结束时间未知）不算长线——与 signals.py 把缺结束时间当短线的惯例一致。
+        """
+        row = self._conn.execute(
+            """SELECT COALESCE(SUM(size * avg_cost), 0) AS c FROM positions
+               WHERE size > 0 AND end_ts > 0 AND end_ts >= ?""",
+            (min_end_ts,),
         ).fetchone()
         return row["c"]
 

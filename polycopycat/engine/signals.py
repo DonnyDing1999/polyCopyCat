@@ -42,6 +42,7 @@ class OrderIntent:
     title: str = ""
     outcome: str = ""
     note: str = ""      # 附注，如「跟随卖出 50%」
+    end_ts: float = 0.0  # 市场结束时间（来自 MarketInfo.end_ts；0=未知），BUY 成交时记进持仓
 
     @property
     def notional(self) -> float:

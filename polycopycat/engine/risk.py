@@ -93,7 +93,33 @@ class RiskGate:
                     f"总敞口将达 ${total_cost + intent.notional:.2f}，"
                     f"超过上限 ${cfg.max_total_exposure_usdc:.2f}"
                 )
+        if cfg.max_long_horizon_exposure_usdc is not None:
+            blocked = self._long_horizon_reason(intent, market)
+            if blocked:
+                return False, blocked
         return True, ""
+
+    def _long_horizon_reason(self, intent: OrderIntent, market: MarketInfo) -> str:
+        """长线敞口闸：本单市场距结算 ≥ N 天时，长线持仓成本 + 本单超上限就拦。
+
+        结束时间未知（end_ts=0）按短线放行，与信号过滤的惯例一致。
+        """
+        cfg = self._config
+        end_ts = getattr(market, "end_ts", 0.0) or 0.0
+        if end_ts <= 0:
+            return ""
+        now = time.time()
+        horizon_s = cfg.long_horizon_exposure_days * 86400
+        if end_ts - now < horizon_s:
+            return ""
+        cost = self._ledger.long_horizon_cost(now + horizon_s)
+        total = cost + intent.notional
+        if total <= cfg.max_long_horizon_exposure_usdc:
+            return ""
+        return (
+            f"长线敞口（距结算≥{cfg.long_horizon_exposure_days:g}天）将达 ${total:.2f}"
+            f"（已有 ${cost:.2f}），超过上限 ${cfg.max_long_horizon_exposure_usdc:.2f}"
+        )
 
     def _exposure_group_reason(self, group: dict, intent: OrderIntent) -> str:
         """事件族敞口闸：命中该组则返回拦截理由，否则空串（放行）。

@@ -165,6 +165,11 @@ class RiskConfig:
     # 都拦不住（额度够、市场不同目标共享），这条按「目标×市场」再切一刀，防单点押注。
     max_market_exposure_per_target_usdc: float | None = None
     max_total_exposure_usdc: float | None = 1000.0
+    # 长线敞口上限（null=关）：距结算 ≥ long_horizon_exposure_days 天的持仓成本合计上限。
+    # 纸面实证：总敞口被数月到 2028 年才结算的长线仓占满，短线机会全被总敞口闸拦掉。
+    # 只拦开新的长线仓；短线单、结束时间未知（end_ts=0）的单/持仓不计入、不受影响。
+    max_long_horizon_exposure_usdc: float | None = None
+    long_horizon_exposure_days: float = 30.0
     daily_max_loss_usdc: float | None = 100.0
     market_blacklist: list[str] = field(default_factory=list)  # condition id 或 slug
     kill_switch_file: str = "STOP"  # 该文件存在时全面停止开新仓
@@ -182,6 +187,10 @@ class RiskConfig:
             self.max_market_exposure_per_target_usdc)
         self.max_total_exposure_usdc = _positive(
             "risk.max_total_exposure_usdc", self.max_total_exposure_usdc)
+        self.max_long_horizon_exposure_usdc = _positive(
+            "risk.max_long_horizon_exposure_usdc", self.max_long_horizon_exposure_usdc)
+        self.long_horizon_exposure_days = _positive(
+            "risk.long_horizon_exposure_days", self.long_horizon_exposure_days, allow_none=False)
         self.daily_max_loss_usdc = _positive("risk.daily_max_loss_usdc", self.daily_max_loss_usdc)
         if not isinstance(self.market_blacklist, list):
             raise ConfigError("risk.market_blacklist 应为字符串数组")

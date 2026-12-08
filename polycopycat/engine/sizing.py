@@ -99,6 +99,7 @@ def plan_buy(
             title=trade.title,
             outcome=trade.outcome,
             note=note,
+            end_ts=getattr(market, "end_ts", 0.0) or 0.0,
         ),
         "",
     )

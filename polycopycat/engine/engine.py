@@ -720,6 +720,7 @@ class CopyEngine:
                 title=trade.title,
                 outcome=trade.outcome,
                 note=f"跟随卖出 {fraction:.0%}",
+                end_ts=getattr(market, "end_ts", 0.0) or 0.0,
             ),
             "",
         )
@@ -859,6 +860,7 @@ class CopyEngine:
             title=position.title,
             outcome=position.outcome,
             note="对账离场：建仓目标已清仓",
+            end_ts=getattr(market, "end_ts", 0.0) or 0.0,
         )
         result: ExecutionResult = self._executor.execute(intent)
         self._ledger.record_order(
@@ -1440,6 +1442,10 @@ class CopyEngine:
             except ClobError as exc:
                 logger.debug("结算检查拉取市场失败 %s: %s", position.condition_id, exc)
                 continue
+            # 顺手回填老持仓的市场结束时间（长线敞口闸的口径；只补 0，不覆盖已有值）
+            self._ledger.backfill_position_end_ts(
+                position.token_id, getattr(market, "end_ts", 0.0) or 0.0
+            )
             if not market.resolved:
                 continue
             price = 1.0 if position.token_id in market.winner_token_ids else 0.0
