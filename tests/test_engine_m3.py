@@ -368,3 +368,39 @@ def test_idle_flush_still_merges_rapid_burst():
         engine.stop()
     assert len(ledger.recent_orders()) == 1  # 连发仍并成一单
     assert "并单 3 笔" in notifier.messages[0]
+
+
+def test_settle_releases_total_exposure_for_risk_gate():
+    """结算清仓后总敞口立即释放：之前被总敞口闸拦下的同一笔单随即放行。"""
+    from polycopycat.engine.signals import OrderIntent
+
+    engine, ledger, _, clob = make_rig(
+        risk={"kill_switch_file": "", "max_market_exposure_usdc": 10000,
+              "max_total_exposure_usdc": 60, "daily_max_loss_usdc": 10000},
+    )
+    seed_position(engine, ledger)  # 成本约 $49，再加 $20 超过 $60 上限
+    assert 40 < ledger.total_cost() < 60
+    intent = OrderIntent(token_id="tok2", condition_id="0xother", side="BUY",
+                         limit_price=0.5, size=40, ref_price=0.5, neg_risk=False)
+    other_market = clob.market  # 另一个仍在交易的市场（结算的是 0xcond）
+    ok, reason = engine._risk.check(intent, other_market)
+    assert not ok and "总敞口" in reason
+
+    resolve_market(clob, winner_token="tokOTHER")
+    engine.reconcile_once()
+    assert ledger.total_cost() == 0
+    ok, reason = engine._risk.check(intent, other_market)
+    assert ok, reason
+
+
+def test_past_end_date_but_unresolved_keeps_position():
+    """过了 end_date 但市场没关闭/没出 winner：不猜结果，持仓与敞口保留。"""
+    engine, ledger, _, clob = make_rig()
+    seed_position(engine, ledger)
+    clob.market = MarketInfo(
+        condition_id="0xcond", tick_size=0.01, min_size=5.0,
+        neg_risk=False, accepting_orders=True, closed=False,
+        end_ts=time.time() - 2 * 86400,
+    )
+    engine.reconcile_once()
+    assert len(ledger.positions()) == 1
