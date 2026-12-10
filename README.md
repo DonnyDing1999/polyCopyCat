@@ -76,6 +76,7 @@ polycopycat watch 0x地址A --stream --backfill 5   # 实时推送 + 启动回�
 
 - 首次轮询只建立基线，不会把历史刷成"新成交"
 - `--stream` 下轮询自动降级为兜底对账（默认 60s）；断线重连后立刻补一轮，与实时通道共用一套去重，不会重复上报
+- `--stream-stale N`（默认 30）：实时流超过 N 秒没推任何成交即判定静默卡死，强制重连并补一轮对账；0 关闭
 
 ### scout —— 找跟单对象
 
@@ -192,6 +193,7 @@ polycopycat report --config copycat.json --mark        # 拉实时盘口给持�
 | `.stream` | true | 实时推送 + 轮询兜底 |
 | `.poll_interval` | null | null = 自动（stream 模式 60s，纯轮询 10s） |
 | `.backfill` | 0 | 启动时回放最近 N 条 |
+| `.stream_stale_s` | 30 | **实时流静默看门狗**：连接没断、ping 正常但超过 N 秒没推任何成交（含非目标地址的全站成交）即判定卡死，强制断开重连并补一轮对账轮询。实证：连接会静默卡到服务端每 2 小时例行断线才恢复，期间只能靠轮询补（延迟中位 170s+）。最小 5，null/0 关闭；`watch --stream` 对应 `--stream-stale` |
 | **notify** |  | 不配 Telegram / Discord 就只打日志 |
 | `.telegram_bot_token_env` | "" | 存 bot token 的**环境变量名**（不是 token 本身） |
 | `.telegram_chat_id` | "" | 接收通知的 chat |

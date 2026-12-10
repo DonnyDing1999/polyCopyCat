@@ -38,6 +38,22 @@ def _address(value: str) -> str:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
+def _stream_stale(value: str) -> float | None:
+    from .engine.config import MIN_STREAM_STALE_S
+
+    try:
+        number = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"应为秒数，实际是 {value!r}") from None
+    if number == 0:
+        return None
+    if number < MIN_STREAM_STALE_S:
+        raise argparse.ArgumentTypeError(
+            f"不能小于 {MIN_STREAM_STALE_S:g} 秒（0 表示关闭），实际是 {number:g}"
+        )
+    return number
+
+
 def _short(text: str) -> str:
     return f"{text[:6]}…{text[-4:]}" if len(text) > 12 else text
 
@@ -96,6 +112,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
             on_trade=watcher.ingest,       # 与轮询共用一套去重，不会重复上报
             on_gap=watcher.request_poll,   # 断线重连后立即对账补漏
             ws_url=args.ws_url,
+            stream_stale_s=args.stream_stale,  # 静默卡死看门狗，0 关闭
         )
         stream.start()
     try:
@@ -303,6 +320,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             # 票池累积器：全站成交在地址过滤前先喂给引擎（发现关闭时引擎侧自动丢弃）
             on_all_trade=engine.observe_site_trade,
             ws_url=args.ws_url or config.ws_url,
+            stream_stale_s=config.watch.stream_stale_s,
         )
         stream.start()
     try:
@@ -704,6 +722,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--ws-url", default=None,
         help="实时推送地址（默认官方 wss://ws-live-data.polymarket.com，"
              "也可用环境变量 POLYCOPYCAT_WS_URL 覆盖）",
+    )
+    p_watch.add_argument(
+        "--stream-stale", type=_stream_stale, default=30.0, metavar="SECONDS",
+        help="实时流静默看门狗：超过这么多秒没推任何成交就强制重连并补一轮对账"
+             "（默认 30，最小 5，0 关闭）",
     )
     p_watch.set_defaults(func=cmd_watch)
 

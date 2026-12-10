@@ -401,6 +401,9 @@ class HealthConfig:
         self.recruit_blocklist = [normalize_address(a) for a in (self.recruit_blocklist or [])]
 
 
+MIN_STREAM_STALE_S = 5.0
+
+
 @dataclass
 class WatchConfig:
     """信号源（复用 watch 的轮询 + 实时推送）。"""
@@ -408,11 +411,22 @@ class WatchConfig:
     stream: bool = True
     poll_interval: float | None = None  # 默认：stream 模式 60s 兜底，纯轮询 10s
     backfill: int = 0
+    # 实时流静默看门狗：超过这么多秒没收到任何成交消息（全站流正常每 10s 几十上百条）
+    # 就判定连接静默卡死，强制断开重连并补一轮对账。null/0 关闭
+    stream_stale_s: float | None = 30.0
 
     def __post_init__(self) -> None:
         self.stream = bool(self.stream)
         self.poll_interval = _positive("watch.poll_interval", self.poll_interval)
         self.backfill = max(0, int(self.backfill))
+        if self.stream_stale_s == 0:
+            self.stream_stale_s = None
+        self.stream_stale_s = _positive("watch.stream_stale_s", self.stream_stale_s)
+        if self.stream_stale_s is not None and self.stream_stale_s < MIN_STREAM_STALE_S:
+            raise ConfigError(
+                f"watch.stream_stale_s 不能小于 {MIN_STREAM_STALE_S:g} 秒（太小会在正常行情"
+                f"间隙误判静默），实际是 {self.stream_stale_s:g}；要关闭请填 null"
+            )
 
 
 @dataclass

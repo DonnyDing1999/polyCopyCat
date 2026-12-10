@@ -17,6 +17,12 @@ snake_case、JSON 字符串/对象四种形态）：一旦携带 filters，服�
 推送链路可能断线丢事件，所以设计上永远搭配轮询兜底使用（见 CLI 的
 ``watch --stream`` 混合模式）：断线重连成功后回调 ``on_gap``，由外部
 立即触发一次对账轮询补漏。
+
+静默看门狗（``stream_stale_s``）：实测连接会静默卡死——没断开、协议层 ping
+照常有回应，但不再推任何成交，直到服务端每 2 小时一次的例行断线才恢复，期间
+只能靠轮询补（延迟中位 170 多秒）。正常时全站流每 10 秒有几十上百条成交，
+所以超过 ``stream_stale_s`` 秒没有任何成交消息（含非目标地址的；pong/心跳
+文本不算）即判定静默，强制断开走重连 + on_gap 对账。
 """
 
 from __future__ import annotations
@@ -25,6 +31,7 @@ import json
 import logging
 import os
 import threading
+import time
 from typing import Callable, Iterable
 
 import websocket
@@ -38,6 +45,8 @@ DEFAULT_WS_URL = "wss://ws-live-data.polymarket.com"
 ENV_WS_URL = "POLYCOPYCAT_WS_URL"
 
 _INITIAL_BACKOFF = 1.0
+# 看门狗检查周期上限（秒）；实际取 min(此值, stale_s/5)
+_STALE_CHECK_INTERVAL = 1.0
 
 
 class TradeStream:
@@ -58,6 +67,8 @@ class TradeStream:
         max_backoff: float = 30.0,
         proto_ping_interval: float = 10.0,
         proto_ping_timeout: float = 5.0,
+        stream_stale_s: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._addresses = {normalize_address(a) for a in addresses}
         if not self._addresses:
@@ -82,6 +93,19 @@ class TradeStream:
         self._app: websocket.WebSocketApp | None = None
         self._backoff = _INITIAL_BACKOFF
         self._connected_once = False
+        # 静默看门狗：None/0 关闭。计时从连上时刻起算，每收到一条成交消息刷新
+        if stream_stale_s is not None and float(stream_stale_s) < 0:
+            raise ValueError(f"stream_stale_s 不能为负数，实际是 {stream_stale_s!r}")
+        self.stream_stale_s = float(stream_stale_s) if stream_stale_s else None
+        self._clock = clock
+        self._last_data_at = clock()
+        self._stale_check_interval = (
+            min(_STALE_CHECK_INTERVAL, self.stream_stale_s / 5)
+            if self.stream_stale_s else _STALE_CHECK_INTERVAL
+        )
+        # 因静默被强制断开后置位：重连成功不立即归位退避，等真收到数据才归位，
+        # 避免"连上即静默"时每秒重连一次
+        self._stale_pending = False
 
     def add_address(self, address: str) -> bool:
         """运行中动态加一个过滤地址（订阅本就是全站流 + 客户端过滤，无需重连）。"""
@@ -145,15 +169,15 @@ class TradeStream:
         return delay
 
     def _handle_open(self, app: websocket.WebSocketApp) -> None:
+        # 先重置计时再起看门狗：新连接从连上时刻起算，不继承上一条连接的静默时长
+        self._last_data_at = self._clock()
         subscription: dict = {"topic": self.topic, "type": self.msg_type}
         if self.filters:
             subscription["filters"] = self.filters
         app.send(json.dumps({"action": "subscribe", "subscriptions": [subscription]}))
-        threading.Thread(
-            target=self._ping_loop, args=(app,),
-            name="polycopycat-stream-ping", daemon=True,
-        ).start()
-        self._backoff = _INITIAL_BACKOFF
+        self._spawn_helpers(app)
+        if not self._stale_pending:
+            self._backoff = _INITIAL_BACKOFF
         if self._connected_once:
             logger.info("实时连接已恢复，触发一次对账轮询补漏")
             if self._on_gap is not None:
@@ -161,6 +185,62 @@ class TradeStream:
         else:
             self._connected_once = True
             logger.info("实时成交流已连接: %s", self.ws_url)
+
+    def _spawn_helpers(self, app: websocket.WebSocketApp) -> None:
+        threading.Thread(
+            target=self._ping_loop, args=(app,),
+            name="polycopycat-stream-ping", daemon=True,
+        ).start()
+        if self.stream_stale_s:
+            threading.Thread(
+                target=self._watchdog_loop, args=(app,),
+                name="polycopycat-stream-watchdog", daemon=True,
+            ).start()
+
+    def _watchdog_loop(self, app: websocket.WebSocketApp) -> None:
+        while not self._stop.is_set() and app.keep_running:
+            if self._check_stale(app):
+                return
+            if self._stop.wait(self._stale_check_interval):
+                return
+
+    def _check_stale(self, app: websocket.WebSocketApp) -> bool:
+        """静默超时则强制断开 ``app`` 并返回 True（随后由 _run 走重连 + on_gap）。"""
+        if not self.stream_stale_s:
+            return False
+        # 只管当前连接：旧连接的看门狗线程可能还没退出，不能误杀新连接
+        if app is not self._app or not app.keep_running:
+            return False
+        idle = self._clock() - self._last_data_at
+        if idle < self.stream_stale_s:
+            return False
+        logger.warning(
+            "实时流已静默 %.0f 秒（连接未断但无任何成交推送，阈值 %.0f 秒），强制断开重连",
+            idle, self.stream_stale_s,
+        )
+        self._stale_pending = True
+        self._force_close(app)
+        return True
+
+    @staticmethod
+    def _force_close(app: websocket.WebSocketApp) -> None:
+        # 不用 app.close()：它会发关闭帧并在本线程里等对端回帧（默认 3s），与接收线程
+        # 抢读同一个 socket。这里先置 keep_running=False，再 shutdown 底层 socket
+        # 让接收线程的 select 立刻醒来 → read() 看到 keep_running=False → teardown，
+        # run_forever 随即返回，_run 进入既有的退避重连。
+        app.keep_running = False
+        sock = app.sock
+        if sock is not None:
+            try:
+                sock.abort()
+            except Exception:  # noqa: BLE001 —— socket 已关也无妨，keep_running 已置位
+                pass
+
+    def _mark_data(self) -> None:
+        self._last_data_at = self._clock()
+        if self._stale_pending:
+            self._stale_pending = False
+            self._backoff = _INITIAL_BACKOFF
 
     def _ping_loop(self, app: websocket.WebSocketApp) -> None:
         # 服务端要求客户端周期性发应用层 ping，长时间不发会被断开
@@ -211,6 +291,8 @@ class TradeStream:
                     "proxyWallet" in entry or "proxy_wallet" in entry
                 ):
                     continue
+                # 任何成交（含非目标地址）都证明流是活的，刷新静默计时
+                self._mark_data()
                 trade = Trade.from_api(entry)
                 # 地址过滤之前：全站成交先喂票池累积器（非目标成交不进 on_trade）
                 if self._on_all_trade is not None:

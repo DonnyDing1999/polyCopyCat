@@ -176,3 +176,23 @@ def test_recruit_dismiss_defaults_and_validation():
         EngineConfig.from_dict(minimal(health={"recruit_dismiss_min_hours": 0}))
     with pytest.raises(ConfigError, match="recruit_dismiss_cooldown_days"):
         EngineConfig.from_dict(minimal(health={"recruit_dismiss_cooldown_days": None}))
+
+
+def test_watch_stream_stale_default_and_null():
+    assert EngineConfig.from_dict(minimal()).watch.stream_stale_s == 30
+    assert EngineConfig.from_dict(minimal(watch={"stream_stale_s": None})).watch.stream_stale_s is None
+    assert EngineConfig.from_dict(minimal(watch={"stream_stale_s": 0})).watch.stream_stale_s is None
+    assert EngineConfig.from_dict(minimal(watch={"stream_stale_s": 45})).watch.stream_stale_s == 45.0
+
+
+@pytest.mark.parametrize("bad", [-1, 4.9, "abc"])
+def test_watch_stream_stale_rejects_bad_values(bad):
+    with pytest.raises(ConfigError, match="stream_stale_s"):
+        EngineConfig.from_dict(minimal(watch={"stream_stale_s": bad}))
+
+
+def test_example_config_has_stream_stale():
+    config = load_config(EXAMPLE)
+    assert config.watch.stream_stale_s == 30
+    raw = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+    assert "_stream_stale_s" in raw["watch"]

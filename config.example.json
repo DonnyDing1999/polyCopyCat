@@ -74,7 +74,9 @@
   "watch": {
     "stream": true,
     "poll_interval": null,
-    "backfill": 0
+    "backfill": 0,
+    "stream_stale_s": 30,
+    "_stream_stale_s": "实时流静默看门狗：连接没断、ping 正常但超过这么多秒没推任何成交（含非目标地址的全站成交）即判定卡死，强制断开重连并补一轮对账轮询。正常时全站流每 10 秒几十上百条成交。最小 5，null 或 0 关闭。默认 30"
   },
   "notify": {
     "telegram_bot_token_env": "",
