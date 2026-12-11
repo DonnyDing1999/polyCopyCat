@@ -351,6 +351,101 @@ def test_sell_not_blocked_by_horizon_gate(rig):
     assert any("跟随卖出" in m for m in notifier.messages)
 
 
+# ---- 特性1b：已过结算时间的市场（过期未结算）BUY 单独归因 ----
+
+def _signal_detail(ledger, tx):
+    row = ledger._conn.execute(
+        "SELECT status, detail FROM signals WHERE trade_key LIKE ?", (f"('{tx}',%",)
+    ).fetchone()
+    return row["status"], row["detail"]
+
+
+def test_buy_dropped_when_market_already_expired(rig):
+    engine, ledger, notifier, clob = rig
+    engine.config.filters.min_days_to_resolution = 1.0
+    clob.market = _market_with_end(-12.6)  # 结束时间已过 12.6 天，尚未结算
+    submit_sync(engine, make_trade(tx="0xe1"))
+    status, detail = _signal_detail(ledger, "0xe1")
+    assert status == "filtered"
+    assert detail == "市场已过结算时间（过期 12.6 天，未结算），不开新仓"
+    assert "距结算" not in detail  # 不再混进期限闸的归因
+    assert ledger.positions() == [] and notifier.messages == []
+
+
+def test_expired_market_reason_wins_over_later_filters(rig):
+    engine, ledger, _, clob = rig
+    engine.config.filters.min_days_to_resolution = 1.0
+    engine.config.filters.blocked_tags = ["games"]
+    clob.market = MarketInfo(
+        condition_id="0xcond", tick_size=0.01, min_size=5.0, neg_risk=False,
+        accepting_orders=True, closed=False, end_ts=time.time() - 2 * 86400,
+        tags=("Sports", "Games"),
+    )
+    # 同时：过期市场 + 屏蔽标签 + 金额低于阈值（$5 < $20）→ 归因应是过期
+    submit_sync(engine, make_trade(tx="0xe2", size=10, price=0.5))
+    status, detail = _signal_detail(ledger, "0xe2")
+    assert status == "filtered" and detail.startswith("市场已过结算时间（过期 2.0 天")
+
+
+def test_expired_market_dropped_even_with_horizon_gate_off(rig):
+    engine, ledger, _, clob = rig
+    assert engine.config.filters.min_days_to_resolution is None
+    clob.market = _market_with_end(-0.5)
+    submit_sync(engine, make_trade(tx="0xe3"))
+    status, detail = _signal_detail(ledger, "0xe3")
+    assert status == "filtered" and detail.startswith("市场已过结算时间")
+    assert ledger.positions() == []
+
+
+def test_market_resolving_in_half_day_keeps_horizon_reason(rig):
+    engine, ledger, _, clob = rig
+    engine.config.filters.min_days_to_resolution = 1.0
+    clob.market = _market_with_end(0.5)
+    submit_sync(engine, make_trade(tx="0xe4"))
+    status, detail = _signal_detail(ledger, "0xe4")
+    assert status == "filtered"
+    assert detail.startswith("距结算 0.5 天 < 下限 1.0 天")
+
+
+def test_market_without_end_date_unchanged_by_expiry_gate(rig):
+    engine, ledger, _, clob = rig
+    engine.config.filters.min_days_to_resolution = 1.0
+    # 有标签且没命中屏蔽品类的无结束日期盘（赛季级体育盘）照旧放行
+    clob.market = MarketInfo(
+        condition_id="0xcond", tick_size=0.01, min_size=5.0, neg_risk=False,
+        accepting_orders=True, closed=False, end_ts=0.0, tags=("Sports", "NCAAF"),
+    )
+    submit_sync(engine, make_trade(tx="0xe5"))
+    assert _signal_detail(ledger, "0xe5")[0] == "executed"
+    # 没有标签的无结束日期盘照旧按「缺少结束时间元数据」拦
+    clob.market = _market_with_end(None)
+    submit_sync(engine, make_trade(tx="0xe6"))
+    status, detail = _signal_detail(ledger, "0xe6")
+    assert status == "filtered" and "缺少结束时间元数据" in detail
+
+
+def test_sell_exits_position_in_expired_market(rig):
+    engine, ledger, notifier, clob = rig
+    engine.config.filters.min_days_to_resolution = 1.0
+    clob.market = _market_with_end(10.0)
+    seed_buy(engine, ledger)
+    engine._mirror.replace(ADDR, {"tok1": 1000})
+    clob.market = _market_with_end(-3.0)  # 市场已过结算时间：离场不该被拦
+    submit_sync(engine, make_trade(tx="0xe7", side="SELL", size=500))
+    assert _signal_detail(ledger, "0xe7")[0] == "executed"
+    assert ledger.positions()[0].size < 48.07
+    assert any("跟随卖出" in m for m in notifier.messages)
+
+
+def test_sell_without_position_in_expired_market_unchanged(rig):
+    engine, ledger, _, clob = rig
+    clob.market = _market_with_end(-3.0)
+    engine._mirror.replace(ADDR, {"tok1": 1000})
+    submit_sync(engine, make_trade(tx="0xe8", side="SELL", size=500))
+    status, detail = _signal_detail(ledger, "0xe8")
+    assert status == "skipped" and "市场已过结算时间" not in detail
+
+
 # ---- 特性2：持仓时 SELL 绕过时效闸与标题过滤 ----
 
 def _make_signal(*, side="SELL", title="Will X happen?", age_s=0.0):
