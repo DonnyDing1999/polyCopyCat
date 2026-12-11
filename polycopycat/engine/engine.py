@@ -457,7 +457,7 @@ class CopyEngine:
         return out
 
     def _plan_group(self, group: MergedGroup) -> _Planned | None:
-        """市场元数据 + 按市场期限复核时效 + 金额过滤 + 仓位计算。"""
+        """市场元数据 + 过期/期限/品类闸 + 按市场期限复核时效 + 金额过滤 + 仓位计算。"""
         label = self._label(group)
         if not group.trade.condition_id:
             # 绝不拿空 id 查 /markets/（返回列表包壳，会被误判成缺结束时间）
@@ -472,6 +472,10 @@ class CopyEngine:
             return None
 
         if group.trade.side == "BUY":
+            expired = self._expired_market_reason(market)
+            if expired:  # 已过结算时间未结算：拿到元数据后第一道闸，单独归因
+                self._mark_group(group, "filtered", expired)
+                return None
             horizon = self._resolution_horizon_reason(market)
             if horizon:  # 短周期市场对 BUY 关闸（组内同市场，一荣俱荣）
                 self._mark_group(group, "filtered", horizon)
@@ -518,6 +522,24 @@ class CopyEngine:
             self._mark_group(group, "skipped", reason)
             return None
         return _Planned(group=group, intent=intent, market=market)
+
+    def _expired_market_reason(self, market: MarketInfo) -> str:
+        """BUY 过期闸：市场结束时间已过（过期未结算）则返回拦截理由，否则空串。
+
+        结束时间要等 CLOB 元数据才知道，所以这是拿到市场后的第一道闸，排在
+        期限闸 / 品类闸 / 按市场时效复核 / 金额阈值之前，日报按理由分组时与
+        「距结算不足 N 天」分得开。不依赖 min_days_to_resolution 开关：往过期
+        市场里开新仓在任何配置下都不该跟。只作用于 BUY（调用方已判定）——
+        已持仓的离场 SELL 照旧放行，未持仓的 SELL 照旧由 _plan_sell 跳过。
+        end_ts 缺失（0）不在此闸处理，交由期限闸原有逻辑。
+        """
+        end_ts = getattr(market, "end_ts", 0.0) or 0.0
+        if not end_ts:
+            return ""
+        overdue_days = (time.time() - end_ts) / 86400
+        if overdue_days <= 0:
+            return ""
+        return f"市场已过结算时间（过期 {overdue_days:.1f} 天，未结算），不开新仓"
 
     def _resolution_horizon_reason(self, market: MarketInfo) -> str:
         """BUY 期限闸：距结算不足下限天数则返回拦截理由，否则空串（放行）。
