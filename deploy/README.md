@@ -61,7 +61,7 @@ journalctl -u polycopycat -f                # 看实时日志
 | 停 | `sudo systemctl stop polycopycat` |
 | 急停不下新单 | `touch ~/polyCopyCat/STOP`（删掉恢复）|
 
-VM 一直开着即可，不受你本地电脑关机影响。跑一周后 `report --by-target` 看谁值得真金白银跟。
+VM 一直开着即可，不受你本地电脑关机影响。跑一周后 `report --by-target` 看谁值得真金白银跟；加 `--mark` 再把未平持仓的浮动盈亏按目标分摊（会联网读盘口，建议对账本拷贝跑）。
 
 ---
 

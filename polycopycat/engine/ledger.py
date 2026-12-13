@@ -171,11 +171,30 @@ class TargetReport:
     bought_notional: float = 0.0   # 跟随该目标累计买入金额（下过的注）
     realized_pnl: float = 0.0      # 可归因的已实现盈亏（卖出跟随平掉的部分）
     settle_pnl: float = 0.0        # 结算/强平盈亏按建仓成本占比分摊到本目标的部分
+    # 以下持仓类字段只在 report_by_target(marks=...) 传了估值时填：未平持仓（size>0）
+    # 的成本与浮动盈亏按与结算归因同一套权重（该 token 各目标 BUY 建仓成本占比）分摊
+    open_cost: float = 0.0         # 占用敞口：分摊到本目标的未平持仓成本
+    open_positions: int = 0        # 本目标参与建仓的未平持仓个数（共建的仓各目标都计 1）
+    upnl_bid: float = 0.0          # 浮动盈亏 @买一价（保守口径）
+    upnl_mid: float = 0.0          # 浮动盈亏 @中间价
+    # 执行质量（不需要估值，总是计算）；没有样本时为 None
+    median_delay_s: float | None = None  # 已执行信号的 created_ts − trade_ts 中位数（秒）
+    buy_slippage: float | None = None    # BUY 成交按成交额加权的平均滑点（价格单位，正=比目标多付）
 
     @property
     def total_pnl(self) -> float:
         """本目标合计盈亏：卖出跟随平仓 + 结算/强平归因。"""
         return self.realized_pnl + self.settle_pnl
+
+    @property
+    def total_with_upnl_bid(self) -> float:
+        """含浮动的合计（@买一价口径）。"""
+        return self.total_pnl + self.upnl_bid
+
+    @property
+    def total_with_upnl_mid(self) -> float:
+        """含浮动的合计（@中间价口径）。"""
+        return self.total_pnl + self.upnl_mid
 
     @property
     def total_signals(self) -> int:
@@ -189,6 +208,42 @@ class TargetReport:
         """执行占信号总数的比例：这个目标有多少动作真的跟得上。"""
         total = self.total_signals
         return self.executed / total if total else 0.0
+
+
+@dataclass(frozen=True)
+class OpenBucket:
+    """查不到建仓来源的未平持仓（report_by_target 的「未按目标归属」浮动部分）。"""
+
+    positions: int = 0
+    cost: float = 0.0
+    upnl_bid: float = 0.0
+    upnl_mid: float = 0.0
+
+
+class ByTargetResult(tuple):
+    """report_by_target 的返回值：仍按 (每目标报告, 未归属已实现, 未归属笔数) 三元组解包，
+    兼容老调用方；估值相关的汇总挂在属性上。
+
+    - unattributed：无建仓来源的未平持仓（OpenBucket；未传估值时为空桶）
+    - unmarked：估值输入里查不到、按成本计的持仓数
+    - marked：是否传了估值
+    """
+
+    def __new__(cls, reports, unattr_pnl, unattr_n, *,
+                unattributed=OpenBucket(), unmarked=0, marked=False):
+        obj = super().__new__(cls, (reports, unattr_pnl, unattr_n))
+        obj.unattributed = unattributed
+        obj.unmarked = unmarked
+        obj.marked = marked
+        return obj
+
+
+def _median(values: list[float] | None) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    return ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2
 
 
 class Ledger:
@@ -893,7 +948,7 @@ class Ledger:
         ).fetchall()
         return {r["status"]: r["n"] for r in rows}
 
-    def report_by_target(self) -> tuple[list[TargetReport], float, int]:
+    def report_by_target(self, marks=None) -> ByTargetResult:
         """按目标拆分：每个目标的信号归属 + 已实现盈亏 + 结算/强平归因。
 
         返回 (每目标报告[按合计盈亏降序], 无法归因的盈亏, 对应订单数)。
@@ -901,6 +956,12 @@ class Ledger:
         (side=SELL) 都是 signal_id=0、不直接挂目标，按该 token 各目标的建仓成本
         (BUY 成交额) 占比把 realized_pnl 分摊进各自的「结算归因」桶；查不到任何
         建仓 BUY 的（非跟单来源的仓）留在「未按目标归属」单列返回。
+
+        marks（可选）：{token_id: (按买一价的价值, 按中间价的价值)}。传了就把每个
+        未平持仓（size>0）的成本与浮动盈亏按**同一套建仓成本权重**分摊给目标——
+        仓位结算时浮动按相同比例转进「结算归因」，合计不跳；无建仓来源的进
+        result.unattributed；marks 里没有的持仓按成本计（浮动 0），数目在 result.unmarked。
+        不传则持仓类字段保持 0，其余与旧版完全一致。
         """
         _KNOWN = {"executed", "filtered", "skipped", "risk_blocked", "netted", "no_fill"}
         with self._lock:
@@ -928,6 +989,25 @@ class Ledger:
                 "SELECT token_id, realized_pnl FROM orders "
                 "WHERE signal_id = 0 AND realized_pnl != 0"
             ).fetchall()
+            # 执行质量：已执行信号的延迟；BUY 成交的滑点（orders.slippage，价格单位）
+            delay_rows = self._conn.execute(
+                "SELECT target, created_ts - trade_ts AS d FROM signals "
+                "WHERE status = 'executed'"
+            ).fetchall()
+            slip_rows = self._conn.execute(
+                """SELECT s.target AS target,
+                          SUM(o.slippage * o.filled_size * o.avg_price) AS w,
+                          SUM(o.filled_size * o.avg_price) AS n
+                   FROM orders o JOIN signals s ON o.signal_id = s.id
+                   WHERE o.side = 'BUY' AND o.filled_size > 0
+                   GROUP BY s.target"""
+            ).fetchall()
+            open_rows = (
+                self._conn.execute(
+                    "SELECT token_id, size, avg_cost FROM positions WHERE size > 0"
+                ).fetchall()
+                if marks is not None else []
+            )
 
         # token -> {target: 建仓成本}
         build_cost: dict[str, dict[str, float]] = {}
@@ -949,6 +1029,39 @@ class Ledger:
                     settle_by_target.get(target, 0.0) + r["realized_pnl"] * cost / total
                 )
 
+        # 未平持仓：成本与浮动按同一套建仓成本权重分摊
+        open_by_target: dict[str, list[float]] = {}  # target -> [成本, 浮动@bid, 浮动@mid, 个数]
+        un_pos, un_cost, un_bid, un_mid = 0, 0.0, 0.0, 0.0
+        unmarked = 0
+        for r in open_rows:
+            cost = r["size"] * r["avg_cost"]
+            mark = marks.get(r["token_id"])
+            if mark is None:
+                unmarked += 1
+                upnl_bid = upnl_mid = 0.0
+            else:
+                upnl_bid, upnl_mid = mark[0] - cost, mark[1] - cost
+            costs = build_cost.get(r["token_id"])
+            total = sum(costs.values()) if costs else 0.0
+            if not costs or total <= 0:
+                un_pos += 1
+                un_cost += cost
+                un_bid += upnl_bid
+                un_mid += upnl_mid
+                continue
+            for target, bcost in costs.items():
+                w = bcost / total
+                acc = open_by_target.setdefault(target, [0.0, 0.0, 0.0, 0])
+                acc[0] += cost * w
+                acc[1] += upnl_bid * w
+                acc[2] += upnl_mid * w
+                acc[3] += 1
+
+        delays: dict[str, list[float]] = {}
+        for r in delay_rows:
+            delays.setdefault(r["target"], []).append(max(0.0, r["d"]))
+        slippage = {r["target"]: r["w"] / r["n"] for r in slip_rows if r["n"]}
+
         agg: dict[str, dict] = {}
         for r in sig_rows:
             bucket = agg.setdefault(r["target"], {"counts": {}, "bought": 0.0, "realized": 0.0})
@@ -957,13 +1070,14 @@ class Ledger:
             bucket = agg.setdefault(r["target"], {"counts": {}, "bought": 0.0, "realized": 0.0})
             bucket["bought"] = r["bought"]
             bucket["realized"] = r["realized"]
-        for target in settle_by_target:  # 只在结算归因里出现的目标也建桶（防御，一般已在信号里）
+        for target in (*settle_by_target, *open_by_target):  # 防御：一般已在信号里
             agg.setdefault(target, {"counts": {}, "bought": 0.0, "realized": 0.0})
 
         reports: list[TargetReport] = []
         for target, bucket in agg.items():
             counts = bucket["counts"]
             other = sum(n for st, n in counts.items() if st not in _KNOWN)
+            opened = open_by_target.get(target, [0.0, 0.0, 0.0, 0])
             reports.append(TargetReport(
                 target=target,
                 executed=counts.get("executed", 0),
@@ -976,6 +1090,16 @@ class Ledger:
                 bought_notional=bucket["bought"],
                 realized_pnl=bucket["realized"],
                 settle_pnl=settle_by_target.get(target, 0.0),
+                open_cost=opened[0],
+                open_positions=opened[3],
+                upnl_bid=opened[1],
+                upnl_mid=opened[2],
+                median_delay_s=_median(delays.get(target)),
+                buy_slippage=slippage.get(target),
             ))
         reports.sort(key=lambda t: (t.total_pnl, t.bought_notional), reverse=True)
-        return reports, unattr_pnl, unattr_n
+        return ByTargetResult(
+            reports, unattr_pnl, unattr_n,
+            unattributed=OpenBucket(un_pos, un_cost, un_bid, un_mid),
+            unmarked=unmarked, marked=marks is not None,
+        )

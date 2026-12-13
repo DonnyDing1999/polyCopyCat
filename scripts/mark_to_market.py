@@ -9,6 +9,8 @@
   - mid：买一卖一中点（盘口单边缺失时退回有的那边）
   - 已结算（closed 且有 winner）的市场按 1.00 / 0.00 计，三种口径相同
 
+估值逻辑在 polycopycat/engine/valuation.py（report --by-target --mark 共用）。
+
 用法：python scripts/mark_to_market.py data/paper-week.sqlite3 [--json out.json]
 """
 
@@ -16,106 +18,19 @@ from __future__ import annotations
 
 import argparse
 import json
-import sqlite3
 import sys
 import time
-from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from dataclasses import asdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from polycopycat.engine.clob import ClobError, ClobReadClient  # noqa: E402
-
-
-@dataclass
-class Valued:
-    token_id: str
-    condition_id: str
-    title: str
-    outcome: str
-    size: float
-    avg_cost: float
-    cost: float
-    status: str          # open / expired_unresolved / resolved_win / resolved_loss / error
-    end: str             # 市场结束时间（UTC，空 = 接口没给）
-    days_to_end: float | None
-    bid: float | None
-    ask: float | None
-    value_bid: float
-    value_mid: float
-    upnl_bid: float
-    upnl_mid: float
-    note: str = ""
-
-
-def read_positions(path: str) -> list[sqlite3.Row]:
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    try:
-        return conn.execute(
-            "SELECT * FROM positions WHERE size > 0 ORDER BY size * avg_cost DESC"
-        ).fetchall()
-    finally:
-        conn.close()
-
-
-def value_position(row: sqlite3.Row, clob: ClobReadClient, now: float) -> Valued:
-    size, avg = float(row["size"]), float(row["avg_cost"])
-    cost = size * avg
-    base = dict(
-        token_id=row["token_id"], condition_id=row["condition_id"] or "",
-        title=row["title"] or "", outcome=row["outcome"] or "",
-        size=size, avg_cost=avg, cost=cost,
-    )
-    try:
-        market = (
-            clob.get_market(row["condition_id"], fresh=True)
-            if row["condition_id"]
-            else clob.get_market_by_token(row["token_id"])
-        )
-    except ClobError as exc:
-        return Valued(**base, status="error", end="", days_to_end=None, bid=None, ask=None,
-                      value_bid=cost, value_mid=cost, upnl_bid=0.0, upnl_mid=0.0,
-                      note=f"市场查询失败，按成本计: {exc}")
-    end = (
-        datetime.fromtimestamp(market.end_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
-        if market.end_ts else ""
-    )
-    days = (market.end_ts - now) / 86400 if market.end_ts else None
-    if market.resolved:
-        price = 1.0 if row["token_id"] in market.winner_token_ids else 0.0
-        value = size * price
-        return Valued(**base, status="resolved_win" if price else "resolved_loss",
-                      end=end, days_to_end=days, bid=price, ask=price,
-                      value_bid=value, value_mid=value,
-                      upnl_bid=value - cost, upnl_mid=value - cost)
-    try:
-        book = clob.get_book(row["token_id"])
-    except ClobError as exc:
-        book = None
-        note = f"盘口查询失败: {exc}"
-    else:
-        note = ""
-    bid = book.bids[0].price if book and book.bids else None
-    ask = book.asks[0].price if book and book.asks else None
-    if bid is not None and ask is not None:
-        mid = (bid + ask) / 2
-    else:
-        mid = bid if bid is not None else ask
-    if mid is None:
-        mid = avg
-        note = note or "盘口两边都空，按成本计"
-    status = "open"
-    if days is not None and days < 0:
-        status = "expired_unresolved"
-        if market.closed:
-            note = (note + "；" if note else "") + "已 closed 但还没有 winner"
-    value_bid = size * (bid or 0.0)
-    value_mid = size * mid
-    return Valued(**base, status=status, end=end, days_to_end=days, bid=bid, ask=ask,
-                  value_bid=value_bid, value_mid=value_mid,
-                  upnl_bid=value_bid - cost, upnl_mid=value_mid - cost, note=note)
+from polycopycat.engine.clob import ClobReadClient  # noqa: E402
+from polycopycat.engine.valuation import (  # noqa: E402,F401  (测试经本脚本引用)
+    Valued,
+    read_positions,
+    value_position,
+)
 
 
 def main(argv: list[str] | None = None) -> int:

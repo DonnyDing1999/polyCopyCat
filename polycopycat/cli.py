@@ -365,7 +365,8 @@ def cmd_report(args: argparse.Namespace) -> int:
         )
         print(f"已实现盈亏: 累计 ${total_pnl:+.2f}，今日 ${today_pnl:+.2f}")
 
-        marks = _mark_positions(positions, args) if args.mark else {}
+        clob = _report_clob(args) if args.mark else None
+        marks = _mark_positions(positions, clob) if clob is not None else {}
         print(f"\n## 当前持仓（{len(positions)} 个）")
         if not positions:
             print("（空仓）")
@@ -412,7 +413,7 @@ def cmd_report(args: argparse.Namespace) -> int:
             _print_pool_status(ledger, report_config)
 
         if args.by_target:
-            _print_by_target(ledger)
+            _print_by_target(ledger, clob)
 
         print(f"\n## 最近订单（最多 {args.limit} 条）")
         rows = ledger.recent_orders(args.limit)
@@ -430,14 +431,38 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
-def _mark_positions(positions, args) -> dict[str, float]:
+class _BookCachingClob:
+    """report --mark 用：同一次 report 里持仓小节和按目标估值共用订单簿，不重复请求。"""
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+        self._books: dict = {}
+
+    def get_book(self, token_id: str):
+        if token_id not in self._books:
+            self._books[token_id] = self._inner.get_book(token_id)
+        return self._books[token_id]
+
+    def get_market(self, condition_id: str, *, fresh: bool = False):
+        return self._inner.get_market(condition_id, fresh=fresh)
+
+    def get_market_by_token(self, token_id: str):
+        return self._inner.get_market_by_token(token_id)
+
+
+def _report_clob(args):
+    from .engine import clob as clob_mod
+
+    return _BookCachingClob(clob_mod.ClobReadClient(base_url=args.clob_url))
+
+
+def _mark_positions(positions, clob) -> dict[str, float]:
     """给每个持仓拉实时买一价（现在全平能拿回的价）做市值重估。
 
     单个 token 取不到盘口就跳过（该仓不参与浮盈亏合计，避免用 0 价虚增亏损）。
     """
-    from .engine.clob import ClobError, ClobReadClient
+    from .engine.clob import ClobError
 
-    clob = ClobReadClient(base_url=args.clob_url)
     marks: dict[str, float] = {}
     for p in positions:
         try:
@@ -512,9 +537,24 @@ def _print_pool_status(ledger, config) -> None:
     print("  （状态按账本事件推断；引擎重启会临时复跟至下一轮巡检）")
 
 
-def _print_by_target(ledger) -> None:
-    """按目标归因：谁的纸面跟单真赚钱、谁的动作跟得上（含结算/强平归因）。"""
-    reports, unattr_pnl, unattr_n = ledger.report_by_target()
+def _print_by_target(ledger, clob=None) -> None:
+    """按目标归因：谁的纸面跟单真赚钱、谁的动作跟得上（含结算/强平归因）。
+
+    传了 clob（report --mark）时再按盘口估值，把未平持仓的成本与浮动盈亏按建仓
+    成本占比分摊给目标，另打一张「持仓与执行质量」表。
+    """
+    failed = 0
+    marks = None
+    if clob is not None:
+        import dataclasses
+
+        from .engine.valuation import marks_from_valued, value_position
+
+        now = time.time()
+        valued = [value_position(dataclasses.asdict(p), clob, now) for p in ledger.positions()]
+        marks, failed = marks_from_valued(valued)
+    result = ledger.report_by_target(marks=marks)
+    reports, unattr_pnl, unattr_n = result
     print(f"\n## 按目标归因（{len(reports)} 个目标）")
     if not reports:
         print("（暂无信号）")
@@ -538,6 +578,60 @@ def _print_by_target(ledger) -> None:
         "  说明：卖出跟随平仓的盈亏已按目标归属；结算/强平盈亏已按建仓成本占比归因；"
         "无跟单来源的仓除外。"
     )
+    if marks is not None:
+        _print_by_target_marked(result, unattr_pnl, failed)
+
+
+def _fmt_delay(seconds: float | None) -> str:
+    return "-" if seconds is None else f"{seconds:.1f}s"
+
+
+def _fmt_slip(slip: float | None) -> str:
+    # orders.slippage 是价格单位（0~1 即 $/份），正 = 比目标多付；展示成「¢/份」
+    return "-" if slip is None else f"{slip * 100:+.2f}¢"
+
+
+def _print_by_target_marked(result, unattr_pnl: float, failed: int) -> None:
+    reports = result[0]
+    un = result.unattributed
+    print("\n## 按目标：持仓浮动与执行质量（--mark，未平持仓按建仓成本占比分摊）")
+    header = (
+        f"  {'目标':<14} {'持仓数':>5}  {'占用敞口':>9}  {'浮动@买一':>9}  {'浮动@中间':>9}  "
+        f"{'含浮动@买一':>10}  {'含浮动@中间':>10}  {'延迟中位':>8}  {'BUY滑点':>8}"
+    )
+    print(header)
+    for t in reports:
+        print(
+            f"  {_short(t.target):<14} {t.open_positions:>5}  ${t.open_cost:>8.2f}  "
+            f"${t.upnl_bid:>+8.2f}  ${t.upnl_mid:>+8.2f}  "
+            f"${t.total_with_upnl_bid:>+9.2f}  ${t.total_with_upnl_mid:>+9.2f}  "
+            f"{_fmt_delay(t.median_delay_s):>8}  {_fmt_slip(t.buy_slippage):>8}"
+        )
+    print(
+        f"  {'未按目标归属':<14} {un.positions:>5}  ${un.cost:>8.2f}  "
+        f"${un.upnl_bid:>+8.2f}  ${un.upnl_mid:>+8.2f}  "
+        f"${unattr_pnl + un.upnl_bid:>+9.2f}  ${unattr_pnl + un.upnl_mid:>+9.2f}"
+    )
+    tot_cost = sum(t.open_cost for t in reports) + un.cost
+    tot_bid = sum(t.upnl_bid for t in reports) + un.upnl_bid
+    tot_mid = sum(t.upnl_mid for t in reports) + un.upnl_mid
+    tot_pnl = sum(t.total_pnl for t in reports) + unattr_pnl
+    print(
+        f"  {'合计':<14} {'':>5}  ${tot_cost:>8.2f}  ${tot_bid:>+8.2f}  ${tot_mid:>+8.2f}  "
+        f"${tot_pnl + tot_bid:>+9.2f}  ${tot_pnl + tot_mid:>+9.2f}"
+    )
+    notes = [
+        "合计 = 各目标 + 未按目标归属；含浮动 = 已实现 + 结算归因 + 浮动",
+        f"未按目标归属：{un.positions} 个无跟单来源的未平仓（成本 ${un.cost:.2f}）"
+        f" + {result[2]} 笔无来源结算/强平（${unattr_pnl:+.2f}）",
+        "持仓数：共建的仓每个建仓目标各计 1；延迟中位 = 已执行信号 created_ts − trade_ts；"
+        "BUY滑点 = 成交价相对目标价，按成交额加权，单位 ¢/份，正 = 比目标多付",
+    ]
+    notes.append(f"{failed} 个持仓取盘口失败，按成本计（浮动记 0）")
+    if result.unmarked:
+        notes.append(f"{result.unmarked} 个持仓没有估值，按成本计")
+    for line in notes:
+        print(f"  说明：{line}")
 
 
 def _us_client(args: argparse.Namespace):
@@ -809,7 +903,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_report.add_argument("--limit", type=int, default=20, help="最近订单条数（默认 20）")
     p_report.add_argument(
         "--mark", action="store_true",
-        help="拉实时买一价给持仓做市值重估，显示浮盈亏与纸面总盈亏（需要网络）",
+        help="拉实时买一价给持仓做市值重估，显示浮盈亏与纸面总盈亏（需要网络）；"
+             "配合 --by-target 时另把未平持仓的成本/浮动盈亏按建仓成本占比分摊到目标，"
+             "并列出每目标延迟中位与 BUY 滑点",
     )
     p_report.add_argument(
         "--clob-url", default=None, help="CLOB 入口（--mark 用；默认官方/环境变量）",
